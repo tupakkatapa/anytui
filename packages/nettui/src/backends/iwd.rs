@@ -56,6 +56,18 @@ pub fn has_stored_credentials(ssid: &str) -> bool {
     nettui::is_ssid_in_known_networks(&stdout, ssid)
 }
 
+/// Drop iwd's stored credentials for a network.
+pub fn forget_network(ssid: &str) -> AppResult<()> {
+    let output = Command::new("iwctl")
+        .args(["known-networks", ssid, "forget"])
+        .output()?;
+
+    if !output.status.success() {
+        return Err(command_error(&output).into());
+    }
+    Ok(())
+}
+
 pub fn connect_wifi(interface: &str, ssid: &str, password: Option<&str>) -> AppResult<String> {
     let output = if let Some(psk) = password {
         if psk.is_empty() {

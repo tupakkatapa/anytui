@@ -11,7 +11,10 @@ use ratatui::{
 };
 use tuigreat::{
     Action, App, AppResult, Theme, Worker, status_line,
-    widgets::{HelpPopup, SearchDirection, SearchPopup, SelectableList, Tabs},
+    widgets::{
+        ConfirmEvent, ConfirmPopup, Footer, HelpPopup, SearchDirection, SearchPopup,
+        SelectableList, Tabs,
+    },
     yank,
 };
 
@@ -49,6 +52,18 @@ fn format_app_stream(s: &AppStream) -> String {
     format!(" {} {} {:3}% {}", mute, bar, s.volume, s.app_name)
 }
 
+/// One complete reading of the audio backend.
+///
+/// Collected on a worker thread: every field costs a `pactl`/`amixer`
+/// subprocess, and doing that on the render thread stalled input for as long
+/// as the tools took to answer -- once a second, forever.
+struct Snapshot {
+    sinks: Vec<Sink>,
+    sources: Vec<Source>,
+    apps: Vec<AppStream>,
+    combined: Vec<(u32, String)>,
+}
+
 struct PwTui {
     theme: Theme,
     tabs: Tabs,
@@ -72,6 +87,12 @@ struct PwTui {
     backend: AudioBackend,
     // Background worker for the slow PipeWire restart
     restart_worker: Worker<Result<String, String>>,
+    // Background worker for the periodic backend poll
+    poll_worker: Worker<Result<Snapshot, String>>,
+    // Confirmation for removing a combined sink
+    confirm: Option<ConfirmPopup<u32>>,
+    // The Combine tab comes and goes with the sinks it needs
+    app_title: String,
 }
 
 /// Run a systemctl command, returning stderr as the error on non-zero exit.
@@ -103,10 +124,14 @@ impl PwTui {
             vec![]
         };
 
+        // Combining two sinks into one needs two sinks to combine.
+        let has_combine_tab = backend == AudioBackend::PulseAudio && sinks.len() >= 2;
         let mut tab_names = vec!["Output".to_string(), "Input".to_string()];
         if backend == AudioBackend::PulseAudio {
             tab_names.push("Apps".to_string());
-            tab_names.push("Combine".to_string());
+            if has_combine_tab {
+                tab_names.push("Combine".to_string());
+            }
         }
         let app_title = format!("Audio Manager v{} ({backend})", env!("CARGO_PKG_VERSION"));
 
@@ -133,6 +158,9 @@ impl PwTui {
             jump_mode: None,
             backend,
             restart_worker: Worker::new(),
+            poll_worker: Worker::new(),
+            confirm: None,
+            app_title,
         })
     }
 
@@ -150,6 +178,7 @@ impl PwTui {
         } else {
             self.combined_selected = self.combined_selected.min(self.combined_modules.len() - 1);
         }
+        self.sync_tabs();
         Ok(())
     }
 
@@ -157,6 +186,70 @@ impl PwTui {
     fn refresh_with_status(&mut self) {
         if let Err(e) = self.refresh() {
             self.status = format!(" Error: {e}");
+        }
+    }
+
+    /// Only the keys that do something where the cursor is now.
+    fn footer_hints(&self) -> &'static [(&'static str, &'static str)] {
+        if self.current_tab() == 3 {
+            &[
+                ("Enter", "select"),
+                ("c", "combine"),
+                ("d", "remove"),
+                ("Tab", "panel"),
+                ("?", "help"),
+            ]
+        } else {
+            &[
+                ("+/-", "volume"),
+                ("m", "mute"),
+                ("Enter", "default"),
+                ("Tab", "next tab"),
+                ("?", "help"),
+            ]
+        }
+    }
+
+    /// Start a background read of the backend, unless one is already running.
+    fn start_poll(&mut self) {
+        if self.poll_worker.busy() {
+            return;
+        }
+        let backend = self.backend;
+        self.poll_worker.spawn(move || {
+            let sinks = backends::get_sinks(backend).map_err(|e| e.to_string())?;
+            let sources = backends::get_sources(backend).map_err(|e| e.to_string())?;
+            let apps = backends::get_app_streams(backend).map_err(|e| e.to_string())?;
+            let combined = if backend == AudioBackend::PulseAudio {
+                backends::pactl::get_combined_modules().map_err(|e| e.to_string())?
+            } else {
+                Vec::new()
+            };
+            Ok(Snapshot {
+                sinks,
+                sources,
+                apps,
+                combined,
+            })
+        });
+    }
+
+    /// Apply a finished poll, keeping the previous listing on failure.
+    fn apply_snapshot(&mut self, snapshot: Result<Snapshot, String>) {
+        match snapshot {
+            Ok(snapshot) => {
+                self.sinks.set_items(snapshot.sinks);
+                self.sources.set_items(snapshot.sources);
+                self.apps.set_items(snapshot.apps);
+                if self.backend == AudioBackend::PulseAudio {
+                    self.combined_modules = snapshot.combined;
+                }
+                self.combined_selected = self
+                    .combined_selected
+                    .min(self.combined_modules.len().saturating_sub(1));
+                self.sync_tabs();
+            }
+            Err(e) => self.status = format!(" Error: {e}"),
         }
     }
 
@@ -272,11 +365,47 @@ impl PwTui {
         });
     }
 
+    /// Combining two sinks into one needs two sinks to combine.
+    fn wants_combine_tab(&self) -> bool {
+        self.backend == AudioBackend::PulseAudio && self.sinks.items().len() >= 2
+    }
+
     fn combine_tab(&self) -> usize {
-        if self.backend == AudioBackend::PulseAudio {
+        if self.tabs.len() > 3 {
             3
         } else {
-            usize::MAX // unreachable — Combine tab doesn't exist for ALSA
+            usize::MAX // unreachable — the Combine tab isn't there
+        }
+    }
+
+    /// Add or drop the Combine tab as sinks appear and disappear.
+    ///
+    /// Combining needs at least two sinks; offering the tab with one is an
+    /// action that cannot work.
+    fn sync_tabs(&mut self) {
+        let wanted = self.wants_combine_tab();
+        if wanted == (self.tabs.len() > 3) {
+            return;
+        }
+
+        let mut names = vec!["Output".to_string(), "Input".to_string()];
+        if self.backend == AudioBackend::PulseAudio {
+            names.push("Apps".to_string());
+            if wanted {
+                names.push("Combine".to_string());
+            }
+        }
+
+        // Keep the current tab if it still exists, otherwise fall back to the
+        // last one rather than off the end.
+        let selected = self.tabs.selected().min(names.len() - 1);
+        let title = self.app_title.clone();
+        self.tabs = Tabs::new(names).with_app_title(title);
+        self.tabs.select(selected);
+
+        if !wanted {
+            self.selected_for_combine.clear();
+            self.combine_right_focus = false;
         }
     }
 
@@ -359,18 +488,29 @@ impl PwTui {
         }
     }
 
-    fn remove_selected_combined(&mut self) {
-        if let Some((module_id, name)) = self.combined_modules.get(self.combined_selected) {
-            let display_name = name
-                .strip_prefix("combined_")
-                .map_or_else(|| name.clone(), |n| format!("Combined {n}"));
-            match backends::pactl::remove_combined_sink(*module_id) {
-                Ok(()) => {
-                    self.status = format!(" Removed: {display_name}");
-                    self.refresh_with_status();
-                }
-                Err(e) => self.status = format!(" Error: {e}"),
+    /// Unload a specific combined-sink module.
+    ///
+    /// Takes the module id rather than reading the selection index, so a
+    /// refresh between the prompt and the answer cannot redirect it.
+    fn remove_combined_module(&mut self, module_id: u32) {
+        let display_name = self
+            .combined_modules
+            .iter()
+            .find(|(id, _)| *id == module_id)
+            .map_or_else(
+                || format!("module {module_id}"),
+                |(_, name)| {
+                    name.strip_prefix("combined_")
+                        .map_or_else(|| name.clone(), |n| format!("Combined {n}"))
+                },
+            );
+
+        match backends::pactl::remove_combined_sink(module_id) {
+            Ok(()) => {
+                self.status = format!(" Removed: {display_name}");
+                self.refresh_with_status();
             }
+            Err(e) => self.status = format!(" Error: {e}"),
         }
     }
 
@@ -757,7 +897,13 @@ impl PwTui {
             Action::Char('c') => self.create_combined(),
             Action::Delete => {
                 if self.combine_right_focus && !self.combined_modules.is_empty() {
-                    self.remove_selected_combined();
+                    // Unloading a module cannot be undone, and `d` sits next
+                    // to the Ctrl+d used for paging.
+                    if let Some((index, name)) =
+                        self.combined_modules.get(self.combined_selected).cloned()
+                    {
+                        self.confirm = Some(ConfirmPopup::new(format!("Remove {name}?"), index));
+                    }
                 } else if !self.combine_right_focus {
                     self.status = " Press l to focus Combined Sinks, then d to delete".to_string();
                 }
@@ -778,7 +924,9 @@ impl App for PwTui {
     }
 
     fn input_mode(&self) -> bool {
-        self.search_mode || self.jump_mode.is_some()
+        // A confirmation reads plain characters: in normal mode `y` parses as
+        // Yank and `n` as SearchNext, so the prompt would never see an answer.
+        self.search_mode || self.jump_mode.is_some() || self.confirm.is_some()
     }
 
     fn tick(&mut self) -> AppResult<()> {
@@ -792,16 +940,21 @@ impl App for PwTui {
                 Err(e) => self.status = format!(" Error: {e}"),
             }
         }
-        // Skip blocking refresh during popups/input to keep UI responsive
-        if self.show_help || self.search_mode || self.jump_mode.is_some() {
+        // Apply finished polls, keeping the previous listing on failure
+        for snapshot in self.poll_worker.poll() {
+            self.apply_snapshot(snapshot);
+        }
+
+        // Don't move the lists out from under a popup or an active search
+        if self.show_help || self.search_mode || self.jump_mode.is_some() || self.confirm.is_some()
+        {
             return Ok(());
         }
         self.refresh_tick += 1;
-        // Refresh every ~1 second (10 ticks at 100ms each)
+        // Poll every ~1 second (10 ticks at 100ms each)
         if self.refresh_tick >= 10 {
             self.refresh_tick = 0;
-            // Keep previous lists and report; never kill the app mid-restart
-            self.refresh_with_status();
+            self.start_poll();
         }
         Ok(())
     }
@@ -843,10 +996,33 @@ impl App for PwTui {
             return Ok(true);
         }
 
+        if let Some(confirm) = &self.confirm {
+            match confirm.apply(action) {
+                ConfirmEvent::Accepted => {
+                    let index = *confirm.target();
+                    self.confirm = None;
+                    self.remove_combined_module(index);
+                }
+                ConfirmEvent::Rejected => {
+                    self.confirm = None;
+                    self.status = " Cancelled".to_string();
+                }
+                ConfirmEvent::Pending => {}
+            }
+            return Ok(true);
+        }
+
         match action {
             Action::Quit => return Ok(false),
             Action::Help => self.show_help = true,
             Action::Refresh => self.refresh_with_status(),
+            Action::PrevTab => {
+                if self.current_tab() == self.combine_tab() {
+                    self.toggle_combine_focus();
+                } else {
+                    self.tabs.previous();
+                }
+            }
             Action::NextTab => {
                 if self.current_tab() == self.combine_tab() {
                     self.toggle_combine_focus();
@@ -896,6 +1072,7 @@ impl App for PwTui {
                 Constraint::Length(1), // Tabs
                 Constraint::Min(5),    // Content
                 Constraint::Length(3), // Status box
+                Constraint::Length(1), // Key hints
             ])
             .split(frame.area());
 
@@ -927,6 +1104,12 @@ impl App for PwTui {
         let status = Paragraph::new(line).block(status_block);
         frame.render_widget(status, chunks[2]);
 
+        Footer::render(frame, chunks[3], self.footer_hints(), &self.theme);
+
+        if let Some(confirm) = &self.confirm {
+            confirm.render(frame, &self.theme);
+        }
+
         if self.show_help {
             let mut bindings = if self.current_tab() == 3 {
                 vec![
@@ -943,6 +1126,8 @@ impl App for PwTui {
                     ("c", "Create combined"),
                     ("d", "Delete combined"),
                     ("r", "Refresh"),
+                    ("Tab/S-Tab", "Next/Prev tab"),
+                    ("C-l", "Redraw"),
                 ]
             } else {
                 vec![
@@ -959,6 +1144,8 @@ impl App for PwTui {
                     ("m", "Mute"),
                     ("Enter", "Set default sink/source"),
                     ("r", "Refresh"),
+                    ("Tab/S-Tab", "Next/Prev tab"),
+                    ("C-l", "Redraw"),
                 ]
             };
             if self.backend == AudioBackend::PulseAudio {
@@ -981,6 +1168,14 @@ impl App for PwTui {
 }
 
 fn main() -> AppResult<()> {
+    if !tuigreat::debug::handle_common_flags(
+        "voltui",
+        env!("CARGO_PKG_VERSION"),
+        "Audio volume control (PipeWire/PulseAudio or ALSA)\n\nUSAGE:\n    voltui\n\nBackends are detected at runtime: pactl, else amixer.\n\nOPTIONS:\n    -h, --help       Print this help message\n    -V, --version    Print the version\n    --debug          Log what the run is doing to /tmp/voltui-debug.log\n    --debug=FILE     Log to FILE instead",
+    ) {
+        return Ok(());
+    }
+
     let Some(backend) = audio::detect_audio_backend() else {
         eprintln!("No audio backend found (install pactl or amixer)");
         std::process::exit(1);

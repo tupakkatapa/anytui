@@ -40,6 +40,17 @@ impl Tabs {
         self.selected
     }
 
+    /// How many tabs there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.titles.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.titles.is_empty()
+    }
+
     pub fn next(&mut self) {
         if !self.titles.is_empty() {
             self.selected = (self.selected + 1) % self.titles.len();
@@ -60,10 +71,20 @@ impl Tabs {
     /// Render tabs as part of a top border line
     /// Output:  ┌─ Tab1 ─┬─ Tab2 ─┐        App Title v0.1 ─┐
     pub fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let mut spans: Vec<Span> = vec![Span::raw(" "), Span::styled("┌", theme.border())];
+        // A lone tab is not a choice, so it is not drawn as one; the app title
+        // still gets its line, without an empty box where the tab would be.
+        let titles: &[String] = if self.titles.len() > 1 {
+            &self.titles
+        } else {
+            &[]
+        };
 
-        // Tabs on the left
-        for (i, title) in self.titles.iter().enumerate() {
+        let mut spans: Vec<Span> = vec![Span::raw(" ")];
+        if !titles.is_empty() {
+            spans.push(Span::styled("┌", theme.border()));
+        }
+
+        for (i, title) in titles.iter().enumerate() {
             if i > 0 {
                 spans.push(Span::styled("┬", theme.border()));
             }
@@ -75,11 +96,13 @@ impl Tabs {
             }
             spans.push(Span::styled(" ─", theme.border()));
         }
-        spans.push(Span::styled("┐", theme.border()));
+        if !titles.is_empty() {
+            spans.push(Span::styled("┐", theme.border()));
+        }
 
         // Calculate title width (title + " ─┐")
         let title_width = self.app_title.as_ref().map_or(0, |t| t.len() + 3);
-        let tabs_width: usize = self.titles.iter().map(|t| t.len() + 5).sum::<usize>() + 2;
+        let tabs_width: usize = titles.iter().map(|t| t.len() + 5).sum::<usize>() + 2;
 
         // Fill with spaces to push title to the right
         let fill_width = (area.width as usize)

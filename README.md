@@ -2,7 +2,7 @@
 
 Sick and tired of visually non-coherent GUI tools and managers which pull god-knows-what packages as their deps, not a fan of complicated CLI tools either. Luckily **anything can be TUI.**
 
-So here is some minimal TUI managers and tools for graphical desktop environments. Built with [Ratatui](https://ratatui.rs/) and a shared library for consistent look and feel. LMK if you feel like something is missing or not working.
+So here is some minimal, stateless TUI managers and tools for graphical desktop environments. Built with [Ratatui](https://ratatui.rs/) and a shared library for consistent look and feel. LMK if you feel like something is missing or not working.
 
 ## Packages
 
@@ -63,21 +63,29 @@ environment.systemPackages = with anytui.packages.x86_64-linux; [
 ```bash
 # Try without installing
 nix run github:tupakkatapa/anytui#voltui
-nix run github:tupakkatapa/anytui#mustui -- ~/Music
+nix run github:tupakkatapa/anytui#mustui -- ~/Music   # or just #mustui
 
 # Common keybindings across most tools
 # j/k     - Navigate up/down
 # g/G     - Jump to top/bottom
-# Tab     - Switch tab
+# Tab     - Next tab (Shift+Tab for previous)
 # /       - Search
 # n/N     - Next/previous match
 # f/F     - Jump to item by first character
 # y       - Yank (copy) selected item
+# d       - Delete/remove/forget the selection (asks first)
+# m       - Mute
+# r       - Refresh
 # Ctrl+u/d - Half page up/down
+# Ctrl+l  - Redraw the screen
 # q       - Quit
 # Esc     - Back / close popup
 # ?       - Help
 # (kaltui types keys into the expression — Esc clears, Ctrl+C quits; caltui has no search)
+#
+# The bottom line of each tool shows the keys that matter where you are.
+# Colours step down to the terminal's own 16 on the Linux console and the
+# vt-series; NO_COLOR (or TERM=dumb) drops colour entirely.
 ```
 
 ## Contributing
@@ -91,12 +99,4 @@ pre-commit run -a     # Run formatters (nixpkgs-fmt, deadnix, statix, rustfmt), 
 
 Pre-commit hooks are installed automatically when entering the dev shell (git-hooks.nix).
 
-### Versioning
-
-- The workspace version in `Cargo.toml` is the overall release version and
-  drives the `CHANGELOG.md` headings.
-- Each TUI carries its own version (shown in its title bar), bumped only when
-  that TUI changes.
-- `scripts/check-versions.sh` runs as a pre-commit hook and fails the commit
-  when a crate (or the workspace) changed since the last release tag without a
-  version bump. Tag releases (`git tag v0.1.2`) to arm it.
+The workspace version in `Cargo.toml` is the overall release version and drives the `CHANGELOG.md` headings, while each TUI carries its own version (shown in its title bar) bumped only when that TUI changes. A pre-commit hook fails the commit when anything changed since the last release tag without a version bump -- tag releases (`git tag v0.1.2`) to arm it.

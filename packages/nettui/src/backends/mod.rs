@@ -42,6 +42,18 @@ pub fn has_stored_credentials(backend: WifiBackend, interface: &str, ssid: &str)
     }
 }
 
+/// Drop stored credentials for a network.
+///
+/// Without this a wrong saved password cannot be corrected from inside the
+/// tool: the backend keeps reusing it and every connect attempt fails.
+pub fn forget_network(backend: WifiBackend, interface: &str, ssid: &str) -> AppResult<()> {
+    match backend {
+        WifiBackend::Iwd => iwd::forget_network(ssid),
+        WifiBackend::Wpa => wpa::forget_network(interface, ssid),
+        WifiBackend::Nmcli => nmcli::forget_network(ssid),
+    }
+}
+
 /// Connect to a Wi-Fi network using the appropriate backend.
 pub fn connect_wifi(
     backend: WifiBackend,

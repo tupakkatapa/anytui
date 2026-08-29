@@ -12,7 +12,8 @@ use ratatui::{
 use tuigreat::{
     Action, App, AppResult, StatusLevel, Theme, Worker,
     widgets::{
-        HelpPopup, InputEvent, SearchDirection, SearchPopup, SelectableList, Tabs, TextInput,
+        ConfirmEvent, ConfirmPopup, Footer, HelpPopup, InputEvent, SearchDirection, SearchPopup,
+        SelectableList, Tabs, TextInput,
     },
     yank,
 };
@@ -90,6 +91,11 @@ struct NetTui {
     sudo_worker: Worker<Result<String, String>>,
     /// Follow-up for the in-flight or failed-over sudo touch.
     pending_sudo: Option<PendingSudo>,
+    /// Confirmation for dropping stored Wi-Fi credentials.
+    confirm: Option<ConfirmPopup<String>>,
+    /// Background interface listing; `networkctl` is a subprocess, so the
+    /// periodic poll must not run on the render thread.
+    iface_worker: Worker<Result<Vec<Interface>, String>>,
 }
 
 impl NetTui {
@@ -140,6 +146,8 @@ impl NetTui {
             worker: Worker::new(),
             sudo_worker: Worker::new(),
             pending_sudo: None,
+            confirm: None,
+            iface_worker: Worker::new(),
         })
     }
 
@@ -183,11 +191,20 @@ impl NetTui {
         }
     }
 
+    /// Start a background interface listing, unless one is already running.
+    fn start_interface_poll(&mut self) {
+        if self.iface_worker.busy() {
+            return;
+        }
+        self.iface_worker
+            .spawn(|| get_interfaces().map_err(|e| e.to_string()));
+    }
+
     /// Phase 1: Trigger a Wi-Fi scan (non-blocking).
     fn trigger_wifi_scan(&mut self) {
         let Some(backend) = self.backend else { return };
-        if let Some(iface) = self.interfaces.items().iter().find(|i| i.itype == "wlan") {
-            backends::trigger_scan(backend, &iface.name);
+        if let Some(iface) = self.selected_wifi_interface().map(|i| i.name.clone()) {
+            backends::trigger_scan(backend, &iface);
             self.wifi.scanning = true;
             self.wifi.scan_triggered = true;
             self.scan_tick = 0;
@@ -202,13 +219,7 @@ impl NetTui {
     /// On backend failure the previous list is kept and the error shown.
     fn fetch_wifi_networks(&mut self) {
         let Some(backend) = self.backend else { return };
-        let Some(iface_name) = self
-            .interfaces
-            .items()
-            .iter()
-            .find(|i| i.itype == "wlan")
-            .map(|i| i.name.clone())
-        else {
+        let Some(iface_name) = self.selected_wifi_interface().map(|i| i.name.clone()) else {
             return;
         };
 
@@ -322,8 +333,53 @@ impl NetTui {
         self.apply_interface_toggle(&name, bring_up, None);
     }
 
+    /// The wireless interface to act on: the highlighted one when it is
+    /// wireless, otherwise the first.
+    ///
+    /// Reading only the first meant that with two adapters, connecting and
+    /// forgetting acted on one while the cursor sat on the other.
     fn selected_wifi_interface(&self) -> Option<&Interface> {
-        self.interfaces.items().iter().find(|i| i.itype == "wlan")
+        self.interfaces
+            .selected()
+            .filter(|i| i.itype == "wlan")
+            .or_else(|| self.interfaces.items().iter().find(|i| i.itype == "wlan"))
+    }
+
+    /// Ask before dropping stored credentials for the selected network.
+    fn ask_forget_network(&mut self) {
+        let Some(backend) = self.backend else { return };
+        let Some(iface) = self.selected_wifi_interface().map(|i| i.name.clone()) else {
+            self.status = " No Wi-Fi interface".to_string();
+            return;
+        };
+        let Some(ssid) = self.networks.selected().map(|n| n.ssid.clone()) else {
+            return;
+        };
+
+        if backends::has_stored_credentials(backend, &iface, &ssid) {
+            self.confirm = Some(ConfirmPopup::new(format!("Forget {ssid}?"), ssid));
+        } else {
+            self.status = format!(" No stored credentials for {ssid}");
+        }
+    }
+
+    /// Drop stored credentials for a specific network.
+    ///
+    /// Takes the SSID rather than reading the selection, so a scan landing
+    /// between the prompt and the answer cannot redirect it.
+    fn forget_network(&mut self, ssid: &str) {
+        let Some(backend) = self.backend else { return };
+        let Some(iface) = self.selected_wifi_interface().map(|i| i.name.clone()) else {
+            return;
+        };
+
+        match backends::forget_network(backend, &iface, ssid) {
+            Ok(()) => {
+                self.status = format!(" Forgot {ssid}");
+                self.refresh();
+            }
+            Err(e) => self.status = format!(" Failed to forget {ssid}: {e}"),
+        }
     }
 
     /// Spawn a background connect; the result lands in `tick` via the worker.
@@ -686,7 +742,7 @@ impl NetTui {
                 1 => self.networks.previous(),
                 _ => {}
             },
-            Action::Left => self.tabs.previous(),
+            Action::Left | Action::PrevTab => self.tabs.previous(),
             Action::Right | Action::NextTab => self.tabs.next(),
             Action::Top => match self.current_tab() {
                 0 => self.interfaces.first(),
@@ -703,6 +759,9 @@ impl NetTui {
                 1 => self.connect_to_network(),
                 _ => {}
             },
+            // Forgetting is how a wrong saved password gets corrected, and
+            // it cannot be undone, so it asks first.
+            Action::Delete if self.current_tab() == 1 => self.ask_forget_network(),
             Action::PageUp => self.half_page_up(),
             Action::PageDown => self.half_page_down(),
             Action::FullPageUp => self.full_page_up(),
@@ -751,14 +810,17 @@ impl App for NetTui {
     }
 
     fn input_mode(&self) -> bool {
-        matches!(
-            self.mode,
-            UiMode::PasswordInput
-                | UiMode::Search
-                | UiMode::Jump { .. }
-                | UiMode::SudoPassword { .. }
-                | UiMode::SudoForScan
-        )
+        // A confirmation reads plain characters: in normal mode `y` parses as
+        // Yank and `n` as SearchNext, so the prompt would never see an answer.
+        self.confirm.is_some()
+            || matches!(
+                self.mode,
+                UiMode::PasswordInput
+                    | UiMode::Search
+                    | UiMode::Jump { .. }
+                    | UiMode::SudoPassword { .. }
+                    | UiMode::SudoForScan
+            )
     }
 
     fn tick(&mut self) -> AppResult<()> {
@@ -773,12 +835,20 @@ impl App for NetTui {
             }
         }
 
+        // Apply finished interface listings, keeping the previous list on error
+        for result in self.iface_worker.poll() {
+            match result {
+                Ok(items) => self.interfaces.set_items(items),
+                Err(e) => self.status = format!(" Error: {e}"),
+            }
+        }
+
         // Periodic interface refresh when on interfaces tab (~3s at 100ms tick)
-        if self.current_tab() == 0 && self.mode == UiMode::Normal {
+        if self.current_tab() == 0 && self.mode == UiMode::Normal && self.confirm.is_none() {
             self.iface_tick += 1;
             if self.iface_tick >= 30 {
                 self.iface_tick = 0;
-                self.refresh();
+                self.start_interface_poll();
             }
         }
 
@@ -830,6 +900,22 @@ impl App for NetTui {
             return Ok(true);
         }
 
+        if let Some(confirm) = &self.confirm {
+            match confirm.apply(action) {
+                ConfirmEvent::Accepted => {
+                    let ssid = confirm.target().clone();
+                    self.confirm = None;
+                    self.forget_network(&ssid);
+                }
+                ConfirmEvent::Rejected => {
+                    self.confirm = None;
+                    self.status = " Cancelled".to_string();
+                }
+                ConfirmEvent::Pending => {}
+            }
+            return Ok(true);
+        }
+
         match &self.mode {
             UiMode::Search => {
                 self.handle_search_action(action);
@@ -863,6 +949,7 @@ impl App for NetTui {
                 Constraint::Length(1), // Tabs
                 Constraint::Min(5),    // Content
                 Constraint::Length(3), // Status box
+                Constraint::Length(1), // Key hints
             ])
             .split(frame.area());
 
@@ -904,6 +991,29 @@ impl App for NetTui {
 
         self.render_status_bar(frame, main_chunks[2], sudo_cached);
 
+        // Naming the tab Tab leads to beats repeating the word "tab".
+        let hints: &[(&str, &str)] = if self.current_tab() == 0 {
+            &[
+                ("Enter", "toggle"),
+                ("r", "refresh"),
+                ("Tab", "Wi-Fi"),
+                ("?", "help"),
+            ]
+        } else {
+            &[
+                ("Enter", "connect"),
+                ("d", "forget"),
+                ("r", "scan"),
+                ("Tab", "Interfaces"),
+                ("?", "help"),
+            ]
+        };
+        Footer::render(frame, main_chunks[3], hints, &self.theme);
+
+        if let Some(confirm) = &self.confirm {
+            confirm.render(frame, &self.theme);
+        }
+
         if self.mode == UiMode::Help {
             let bindings = [
                 ("j/k", "Navigate"),
@@ -916,7 +1026,10 @@ impl App for NetTui {
                 ("y", "Yank (copy)"),
                 ("f/F", "Jump to char"),
                 ("Enter", "Toggle/Connect"),
+                ("d", "Forget network"),
                 ("r", "Refresh"),
+                ("Tab/S-Tab", "Next/Prev tab"),
+                ("C-l", "Redraw"),
                 ("q", "Quit"),
             ];
             HelpPopup::render(frame, &bindings, &self.theme);
@@ -937,6 +1050,14 @@ impl App for NetTui {
 }
 
 fn main() -> AppResult<()> {
+    if !tuigreat::debug::handle_common_flags(
+        "nettui",
+        env!("CARGO_PKG_VERSION"),
+        "Network manager (iwd, wpa_supplicant or NetworkManager)\n\nUSAGE:\n    nettui\n\nBackends are detected at runtime: iwctl, wpa_cli, else nmcli.\n\nOPTIONS:\n    -h, --help       Print this help message\n    -V, --version    Print the version\n    --debug          Log what the run is doing to /tmp/nettui-debug.log\n    --debug=FILE     Log to FILE instead",
+    ) {
+        return Ok(());
+    }
+
     let app = NetTui::new()?;
     tuigreat::app::run(app)
 }

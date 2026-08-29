@@ -81,6 +81,16 @@ pub fn has_stored_credentials(interface: &str, ssid: &str) -> bool {
     find_configured_network(interface, ssid).is_some()
 }
 
+/// Remove the configured network and persist the change, so the credentials
+/// do not come back on the next `wpa_supplicant` restart.
+pub fn forget_network(interface: &str, ssid: &str) -> AppResult<()> {
+    let Some(net_id) = find_configured_network(interface, ssid) else {
+        return Err(format!("no stored credentials for '{ssid}'").into());
+    };
+    wpa_cli_ok(interface, &["remove_network", &net_id])?;
+    wpa_cli_ok(interface, &["save_config"])
+}
+
 pub fn connect_wifi(interface: &str, ssid: &str, password: Option<&str>) -> AppResult<String> {
     let quoted_ssid = format!("\"{ssid}\"");
 

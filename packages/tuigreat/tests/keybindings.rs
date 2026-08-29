@@ -224,11 +224,31 @@ fn test_input_mode_paste() {
 #[test]
 fn test_tab_switching() {
     assert_eq!(KeyHandler::parse(key(KeyCode::Tab)), Action::NextTab);
-    assert_eq!(KeyHandler::parse(key(KeyCode::BackTab)), Action::NextTab);
     assert_eq!(
         KeyHandler::parse_input_mode(key(KeyCode::Tab)),
         Action::NextTab
     );
+}
+
+#[test]
+fn shift_tab_goes_back_a_tab() {
+    // Shift+Tab used to be an alias for Tab, so the previous-tab direction
+    // was unreachable.
+    assert_eq!(KeyHandler::parse(key(KeyCode::BackTab)), Action::PrevTab);
+    assert_eq!(
+        KeyHandler::parse_input_mode(key(KeyCode::BackTab)),
+        Action::PrevTab
+    );
+}
+
+#[test]
+fn ctrl_l_redraws_and_does_not_navigate() {
+    assert_eq!(
+        KeyHandler::parse(key_ctrl(KeyCode::Char('l'))),
+        Action::Redraw
+    );
+    // Plain 'l' is still vim-right.
+    assert_eq!(KeyHandler::parse(key(KeyCode::Char('l'))), Action::Right);
 }
 
 // ============================================================================
@@ -244,5 +264,19 @@ fn test_char_passthrough() {
     assert_eq!(
         KeyHandler::parse(key(KeyCode::Char('='))),
         Action::Char('=')
+    );
+}
+
+#[test]
+fn ctrl_y_yanks_where_plain_y_is_a_character() {
+    // kaltui needs to type 'y' (the unit "yd"), so the calculator tab cannot
+    // treat it as a command.
+    assert_eq!(
+        KeyHandler::parse_input_mode(key_ctrl(KeyCode::Char('y'))),
+        Action::Yank
+    );
+    assert_eq!(
+        KeyHandler::parse_input_mode(key(KeyCode::Char('y'))),
+        Action::Char('y')
     );
 }

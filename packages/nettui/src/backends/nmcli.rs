@@ -55,6 +55,19 @@ pub fn has_stored_credentials(ssid: &str) -> bool {
         })
 }
 
+/// Delete the saved connection profile for a network.
+pub fn forget_network(ssid: &str) -> AppResult<()> {
+    let output = Command::new("nmcli")
+        .args(["connection", "delete", "id", ssid])
+        .output()?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("nmcli connection delete failed: {stderr}").into());
+    }
+    Ok(())
+}
+
 pub fn connect_wifi(interface: &str, ssid: &str, password: Option<&str>) -> AppResult<String> {
     let mut args = vec!["dev", "wifi", "connect", ssid, "ifname", interface];
     if let Some(psk) = password {

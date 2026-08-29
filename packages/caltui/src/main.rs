@@ -7,7 +7,7 @@ use ratatui::{
 };
 use tuigreat::{
     Action, App, AppResult, Theme,
-    widgets::{HelpPopup, Tabs},
+    widgets::{Footer, HelpPopup, Tabs},
 };
 
 struct CalTui {
@@ -245,6 +245,7 @@ impl App for CalTui {
                 Constraint::Length(1), // Tabs
                 Constraint::Min(10),   // Calendar area
                 Constraint::Length(3), // Status box
+                Constraint::Length(1), // Key hints
             ])
             .split(frame.area());
 
@@ -278,6 +279,19 @@ impl App for CalTui {
             .block(status_block);
         frame.render_widget(status, main_chunks[2]);
 
+        Footer::render(
+            frame,
+            main_chunks[3],
+            &[
+                ("h/l", "day"),
+                ("j/k", "week"),
+                ("C-u/C-d", "month"),
+                ("r", "today"),
+                ("?", "help"),
+            ],
+            &self.theme,
+        );
+
         if self.show_help {
             let bindings = [
                 ("h/l", "Previous/next day"),
@@ -285,6 +299,7 @@ impl App for CalTui {
                 ("Ctrl+u/d, PgUp/PgDn", "Previous/next month"),
                 ("g/G", "Previous/next year"),
                 ("r", "Go to today"),
+                ("C-l", "Redraw"),
                 ("q", "Quit"),
                 ("?", "Toggle help"),
             ];
@@ -394,6 +409,14 @@ impl CalTui {
 }
 
 fn main() -> AppResult<()> {
+    if !tuigreat::debug::handle_common_flags(
+        "caltui",
+        env!("CARGO_PKG_VERSION"),
+        "Calendar viewer\n\nUSAGE:\n    caltui\n\nOPTIONS:\n    -h, --help       Print this help message\n    -V, --version    Print the version\n    --debug          Log what the run is doing to /tmp/caltui-debug.log\n    --debug=FILE     Log to FILE instead",
+    ) {
+        return Ok(());
+    }
+
     let app = CalTui::new();
     tuigreat::app::run(app)
 }

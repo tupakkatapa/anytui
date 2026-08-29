@@ -40,6 +40,9 @@ pub trait App {
 fn restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    // Put stderr back before anything else prints, so a panic message lands
+    // where it can be read.
+    crate::debug::restore_stderr();
 }
 
 /// Run the TUI application event loop.
@@ -48,6 +51,7 @@ fn restore_terminal() {
 /// Returns an error if terminal setup, rendering, or event handling fails.
 pub fn run<A: App>(mut app: A) -> AppResult<()> {
     enable_raw_mode()?;
+    crate::debug::redirect_stderr();
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, SetTitle(app.title()))?;
     let backend = CrosstermBackend::new(stdout);
@@ -85,7 +89,12 @@ fn run_loop<A: App>(
             } else {
                 KeyHandler::parse(key)
             };
-            if !app.handle_action(action)? {
+            // Repainting is the same for every app: ratatui only writes cells
+            // it believes changed, so output from another process stays on
+            // screen until the buffer is discarded.
+            if action == Action::Redraw {
+                terminal.clear()?;
+            } else if !app.handle_action(action)? {
                 return Ok(());
             }
         }

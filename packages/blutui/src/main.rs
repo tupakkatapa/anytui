@@ -10,7 +10,10 @@ use ratatui::{
 };
 use tuigreat::{
     Action, App, AppResult, StatusLevel, Theme, Worker,
-    widgets::{HelpPopup, SearchDirection, SearchPopup, SelectableList, Tabs, centered_rect},
+    widgets::{
+        ConfirmEvent, ConfirmPopup, Footer, HelpPopup, SearchDirection, SearchPopup,
+        SelectableList, Tabs, centered_rect,
+    },
     yank,
 };
 
@@ -35,6 +38,15 @@ enum UiMode {
     PinConfirm,
 }
 
+/// Paired and discovered device lists.
+///
+/// Read on a worker thread: each list costs a `bluetoothctl` subprocess, and
+/// polling them from the render loop stalled input every second.
+struct DeviceLists {
+    paired: Vec<Device>,
+    available: Option<Vec<Device>>,
+}
+
 struct BtTui {
     theme: Theme,
     tabs: Tabs,
@@ -55,6 +67,10 @@ struct BtTui {
     pin_value: String,
     // Background connect (bluetoothctl connect can take ~10s)
     connect_worker: Worker<Result<String, String>>,
+    // Background device listing
+    list_worker: Worker<DeviceLists>,
+    // Confirmation for unpairing
+    confirm: Option<ConfirmPopup<String>>,
 }
 
 impl BtTui {
@@ -88,7 +104,7 @@ impl BtTui {
                 let icon = device_icon(&d.icon);
                 format!("  {} {}", icon, d.name)
             })
-            .with_empty_text("No devices — r to scan")
+            .with_empty_text("No devices — s to scan")
             .with_key_fn(|d| d.address.clone()),
             mode: UiMode::default(),
             status: if scanning {
@@ -108,6 +124,8 @@ impl BtTui {
             pairing_started: None,
             pin_value: String::new(),
             connect_worker: Worker::new(),
+            list_worker: Worker::new(),
+            confirm: None,
         })
     }
 
@@ -136,6 +154,51 @@ impl BtTui {
         } else {
             " Bluetooth OFF".to_string()
         };
+    }
+
+    /// Keys worth showing for the tab in view.
+    fn footer_hints(&self) -> &'static [(&'static str, &'static str)] {
+        // Naming the tab Tab leads to beats repeating the word "tab".
+        if self.current_tab() == 0 {
+            &[
+                ("Enter", "pair"),
+                ("s", "scan"),
+                ("P", "power"),
+                ("Tab", "Paired"),
+                ("?", "help"),
+            ]
+        } else {
+            &[
+                ("Enter", "connect"),
+                ("d", "remove"),
+                ("P", "power"),
+                ("Tab", "Available"),
+                ("?", "help"),
+            ]
+        }
+    }
+
+    /// Start a background device listing, unless one is already running.
+    fn start_device_poll(&mut self, include_available: bool) {
+        if self.list_worker.busy() {
+            return;
+        }
+        self.list_worker.spawn(move || DeviceLists {
+            paired: get_paired_devices().unwrap_or_default(),
+            available: include_available.then(|| get_available_devices().unwrap_or_default()),
+        });
+    }
+
+    /// Apply a finished device listing.
+    fn apply_device_lists(&mut self, lists: DeviceLists) {
+        self.paired.set_items(lists.paired);
+        if let Some(available) = lists.available {
+            let count = available.len();
+            self.available.set_items(available);
+            if self.scanning && !self.pairing_in_progress && !self.connect_worker.busy() {
+                self.status = format!(" Scanning... ({count} found)");
+            }
+        }
     }
 
     fn toggle_power(&mut self) {
@@ -258,22 +321,23 @@ impl BtTui {
         self.status = status;
     }
 
-    fn remove_selected(&mut self) {
+    /// Remove a specific paired device.
+    ///
+    /// Takes the address rather than reading the selection, so a background
+    /// refresh between the prompt and the answer cannot redirect it.
+    fn remove_device_by_address(&mut self, addr: &str) {
         if !self.controller_powered {
             self.status = " Bluetooth is off".to_string();
             return;
         }
-        if self.current_tab() != 1 {
-            return;
-        }
-        let Some((addr, name)) = self
+        let name = self
             .paired
-            .selected()
-            .map(|d| (d.address.clone(), d.name.clone()))
-        else {
-            return;
-        };
-        match remove_device(&addr) {
+            .items()
+            .iter()
+            .find(|d| d.address == addr)
+            .map_or_else(|| addr.to_string(), |d| d.name.clone());
+
+        match remove_device(addr) {
             Ok(()) => {
                 self.refresh();
                 self.status = format!(" Removed {name}");
@@ -496,7 +560,10 @@ impl BtTui {
                 return false;
             }
             Action::Help => self.mode = UiMode::Help,
-            Action::Refresh => {
+            // `r` refreshes in every other tool, so it refreshes here too;
+            // starting and stopping discovery moved to `s`.
+            Action::Refresh => self.refresh(),
+            Action::Char('s') => {
                 if self.scanning {
                     self.stop_scan();
                 } else {
@@ -505,13 +572,20 @@ impl BtTui {
             }
             Action::Down => self.focused_list().next(),
             Action::Up => self.focused_list().previous(),
-            Action::Left => self.tabs.previous(),
+            Action::Left | Action::PrevTab => self.tabs.previous(),
             Action::Right | Action::NextTab => self.tabs.next(),
             Action::Top => self.focused_list().first(),
             Action::Bottom => self.focused_list().last(),
             Action::Select => self.connect_selected(),
             Action::Char('P') => self.toggle_power(),
-            Action::Delete if self.current_tab() == 1 => self.remove_selected(),
+            // Unpairing cannot be undone, and `d` sits beside the Ctrl+d used
+            // for paging, so ask first.
+            Action::Delete if self.current_tab() == 1 => {
+                if let Some(device) = self.paired.selected() {
+                    let (name, addr) = (device.name.clone(), device.address.clone());
+                    self.confirm = Some(ConfirmPopup::new(format!("Remove {name}?"), addr));
+                }
+            }
             // Esc while pairing cancels the attempt
             Action::Back if self.pairing_in_progress => {
                 cancel_pairing();
@@ -566,7 +640,9 @@ impl App for BtTui {
     }
 
     fn input_mode(&self) -> bool {
-        matches!(self.mode, UiMode::Search | UiMode::Jump { .. })
+        // A confirmation reads plain characters: in normal mode `y` parses as
+        // Yank and `n` as SearchNext, so the prompt would never see an answer.
+        matches!(self.mode, UiMode::Search | UiMode::Jump { .. }) || self.confirm.is_some()
     }
 
     fn tick(&mut self) -> AppResult<()> {
@@ -575,37 +651,34 @@ impl App for BtTui {
         self.poll_connect_worker();
         self.poll_pairing_state();
 
-        // Skip blocking refreshes during popups/input to keep UI responsive
-        if self.mode != UiMode::Normal {
+        // Device listings always land, even behind a popup, so the lists are
+        // current the moment it closes.
+        for lists in self.list_worker.poll() {
+            self.apply_device_lists(lists);
+        }
+
+        // Don't move the lists under an open popup or an active search
+        if self.mode != UiMode::Normal || self.confirm.is_some() {
             return Ok(());
         }
 
-        // Periodic refresh of paired list (~2 seconds at 100ms tick rate)
+        // Periodic device listing: ~1s while scanning, ~2s otherwise
         if self.controller_powered {
             self.paired_tick += 1;
-            if self.paired_tick >= 20 {
+            self.tick_count += 1;
+
+            if self.scanning && self.tick_count >= 10 {
+                self.tick_count = 0;
                 self.paired_tick = 0;
-                let paired = get_paired_devices().unwrap_or_default();
-                self.paired.set_items(paired);
+                self.start_device_poll(true);
+            } else if !self.scanning && self.paired_tick >= 20 {
+                self.paired_tick = 0;
+                self.start_device_poll(false);
             }
         }
 
-        // Scanning logic
         if self.scanning {
-            self.tick_count += 1;
             self.discovery_tick += 1;
-
-            // Refresh every ~1 second (10 ticks at 100ms each)
-            if self.tick_count >= 10 {
-                self.tick_count = 0;
-                let available = get_available_devices().unwrap_or_default();
-                let count = available.len();
-                self.available.set_items(available);
-                if !self.pairing_in_progress && !self.connect_worker.busy() {
-                    self.status = format!(" Scanning... ({count} found)");
-                }
-            }
-
             // Restart discovery every ~15 seconds to keep it active
             // (BlueZ stops discovery after timeout)
             if self.discovery_tick >= 150 {
@@ -645,6 +718,22 @@ impl App for BtTui {
             return Ok(true);
         }
 
+        if let Some(confirm) = &self.confirm {
+            match confirm.apply(action) {
+                ConfirmEvent::Accepted => {
+                    let addr = confirm.target().clone();
+                    self.confirm = None;
+                    self.remove_device_by_address(&addr);
+                }
+                ConfirmEvent::Rejected => {
+                    self.confirm = None;
+                    self.status = " Cancelled".to_string();
+                }
+                ConfirmEvent::Pending => {}
+            }
+            return Ok(true);
+        }
+
         Ok(self.handle_normal(action))
     }
 
@@ -655,6 +744,7 @@ impl App for BtTui {
                 Constraint::Length(1), // Tabs
                 Constraint::Min(5),    // Content
                 Constraint::Length(3), // Status box
+                Constraint::Length(1), // Key hints
             ])
             .split(frame.area());
 
@@ -707,6 +797,12 @@ impl App for BtTui {
         .block(status_block);
         frame.render_widget(status, main_chunks[2]);
 
+        Footer::render(frame, main_chunks[3], self.footer_hints(), &self.theme);
+
+        if let Some(confirm) = &self.confirm {
+            confirm.render(frame, &self.theme);
+        }
+
         if self.mode == UiMode::Help {
             let bindings = [
                 ("j/k", "Navigate up/down"),
@@ -723,7 +819,10 @@ impl App for BtTui {
                 ("Esc", "Cancel pairing"),
                 ("d", "Remove paired"),
                 ("P", "Toggle adapter power"),
-                ("r", "Start/Stop scan"),
+                ("s", "Start/Stop scan"),
+                ("r", "Refresh"),
+                ("Tab/S-Tab", "Next/Prev tab"),
+                ("C-l", "Redraw"),
                 ("q", "Quit"),
             ];
             HelpPopup::render(frame, &bindings, &self.theme);
@@ -746,6 +845,14 @@ impl App for BtTui {
 }
 
 fn main() -> AppResult<()> {
+    if !tuigreat::debug::handle_common_flags(
+        "blutui",
+        env!("CARGO_PKG_VERSION"),
+        "Bluetooth manager (BlueZ)\n\nUSAGE:\n    blutui\n\nRequires bluetoothctl and a running bluetooth service.\n\nOPTIONS:\n    -h, --help       Print this help message\n    -V, --version    Print the version\n    --debug          Log what the run is doing to /tmp/blutui-debug.log\n    --debug=FILE     Log to FILE instead",
+    ) {
+        return Ok(());
+    }
+
     let app = BtTui::new()?;
     let result = tuigreat::app::run(app);
     // Reap background children (scan + pairing agent) on every exit path

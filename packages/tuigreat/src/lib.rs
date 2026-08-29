@@ -1,5 +1,6 @@
 pub mod app;
 pub mod clipboard;
+pub mod debug;
 pub mod keys;
 pub mod status;
 pub mod theme;

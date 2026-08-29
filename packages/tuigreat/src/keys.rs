@@ -28,11 +28,15 @@ pub enum Action {
     Paste, // p
     // Tabs
     NextTab, // Tab
+    PrevTab, // Shift+Tab
     // Cancel current input/popup (Esc in input mode)
     Cancel,
     // Other
     Help,
     Refresh,
+    /// Ctrl+L - repaint from scratch after something else wrote to the
+    /// terminal and corrupted the screen.
+    Redraw,
     VolumeUp,
     VolumeDown,
     Mute,
@@ -52,6 +56,9 @@ impl KeyHandler {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Action::Quit,
 
+            // Repaint (checked before the vim 'l' binding below)
+            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => Action::Redraw,
+
             // Vim navigation
             KeyCode::Char('j') | KeyCode::Down => Action::Down,
             KeyCode::Char('k') | KeyCode::Up => Action::Up,
@@ -62,7 +69,8 @@ impl KeyHandler {
             KeyCode::Enter => Action::Select,
 
             // Tab switching
-            KeyCode::Tab | KeyCode::BackTab => Action::NextTab,
+            KeyCode::Tab => Action::NextTab,
+            KeyCode::BackTab => Action::PrevTab,
 
             // Jump navigation (vim style)
             KeyCode::Char('g' | '0' | '^') | KeyCode::Home => Action::Top,
@@ -132,15 +140,24 @@ impl KeyHandler {
             KeyCode::Esc => Action::Cancel,
             KeyCode::Backspace => Action::Back,
             KeyCode::Enter => Action::Select,
-            KeyCode::Tab | KeyCode::BackTab => Action::NextTab,
+            KeyCode::Tab => Action::NextTab,
+            KeyCode::BackTab => Action::PrevTab,
             KeyCode::Left => Action::Left,
             KeyCode::Right => Action::Right,
+            // A text field ignores these; a list beside one does not.
+            KeyCode::Up => Action::Up,
+            KeyCode::Down => Action::Down,
             KeyCode::Home => Action::Top,
             KeyCode::End => Action::Bottom,
             KeyCode::Delete => Action::Delete,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Action::Quit,
             KeyCode::Char('v' | 'V') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 Action::Paste
+            }
+            // Plain 'y' is a character to be typed here, so yanking needs a
+            // chord.
+            KeyCode::Char('y' | 'Y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Action::Yank
             }
             // Other control chords are not text; swallow them so e.g. Ctrl+A
             // doesn't insert a literal 'a' into a password.
