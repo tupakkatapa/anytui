@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- nettui: hardware-key (YubiKey/`pam_u2f`) sudo support — when the sudo PAM
+  stack includes `pam_u2f`, privileged actions prompt "Touch your security
+  key" (with a `[TOUCH KEY]` badge) instead of the password popup; the popup
+  remains the fallback when the key isn't touched.
+
 - Shared `TextInput` widget: cursor movement (arrows/Home/End/Delete), clipboard
   paste (Ctrl+V / Ctrl+Shift+V), and masked mode — used by nettui password
   prompts, mustui's path prompt, and kaltui's expression field.

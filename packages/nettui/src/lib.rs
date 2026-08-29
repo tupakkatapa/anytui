@@ -179,6 +179,15 @@ pub fn dbm_to_percent(dbm: i32) -> u8 {
 
 pub use tuigreat::strip_ansi;
 
+/// Check whether a PAM service file enables `pam_u2f` on an active auth line.
+#[must_use]
+pub fn pam_has_u2f(pam_conf: &str) -> bool {
+    pam_conf.lines().any(|line| {
+        let line = line.trim();
+        !line.starts_with('#') && line.starts_with("auth") && line.contains("pam_u2f.so")
+    })
+}
+
 /// Check if an SSID appears in iwctl known-networks output (already ANSI-stripped).
 #[must_use]
 pub fn is_ssid_in_known_networks(output: &str, ssid: &str) -> bool {

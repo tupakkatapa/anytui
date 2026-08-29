@@ -40,7 +40,7 @@ impl CalcTui {
         Self {
             theme: Theme::default(),
             tabs: Tabs::new(vec!["Calculator".to_string(), "History".to_string()])
-                .with_app_title("Calculator v0.1"),
+                .with_app_title(concat!("Calculator v", env!("CARGO_PKG_VERSION"))),
             input: TextInput::new(false),
             result: String::new(),
             history: Vec::new(),

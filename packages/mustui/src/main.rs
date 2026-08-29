@@ -120,7 +120,7 @@ impl MusicTui {
         let mut app = Self {
             theme: Theme::default(),
             tabs: Tabs::new(vec!["Library".to_string(), "Now Playing".to_string()])
-                .with_app_title("Music Player v0.1"),
+                .with_app_title(concat!("Music Player v", env!("CARGO_PKG_VERSION"))),
             artists: SelectableList::new(artists, |a| a.name.clone()),
             albums: SelectableList::new(albums, |a| a.name.clone()),
             songs: SelectableList::new(vec![], |s| s.name.clone()),

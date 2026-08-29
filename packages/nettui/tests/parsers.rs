@@ -347,3 +347,28 @@ fn test_known_networks_no_data_rows() {
   ──────────────────";
     assert!(!is_ssid_in_known_networks(output, "Anything"));
 }
+
+// ============================================================================
+// PAM u2f detection
+// ============================================================================
+
+#[test]
+fn test_pam_has_u2f_detects_auth_line() {
+    let conf = "account required pam_unix.so\n\
+                auth sufficient /nix/store/xxx-pam_u2f-1.4.0/lib/security/pam_u2f.so # u2f\n\
+                auth sufficient pam_unix.so likeauth try_first_pass\n";
+    assert!(nettui::pam_has_u2f(conf));
+}
+
+#[test]
+fn test_pam_has_u2f_ignores_comments_and_other_stacks() {
+    // Commented-out line does not count
+    assert!(!nettui::pam_has_u2f(
+        "# auth sufficient pam_u2f.so\nauth required pam_unix.so\n"
+    ));
+    // pam_u2f outside an auth line does not count
+    assert!(!nettui::pam_has_u2f(
+        "session optional pam_u2f.so\nauth required pam_deny.so\n"
+    ));
+    assert!(!nettui::pam_has_u2f(""));
+}

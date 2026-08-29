@@ -90,3 +90,13 @@ pre-commit run -a     # Run formatters (nixpkgs-fmt, deadnix, statix, rustfmt), 
 ```
 
 Pre-commit hooks are installed automatically when entering the dev shell (git-hooks.nix).
+
+### Versioning
+
+- The workspace version in `Cargo.toml` is the overall release version and
+  drives the `CHANGELOG.md` headings.
+- Each TUI carries its own version (shown in its title bar), bumped only when
+  that TUI changes.
+- `scripts/check-versions.sh` runs as a pre-commit hook and fails the commit
+  when a crate (or the workspace) changed since the last release tag without a
+  version bump. Tag releases (`git tag v0.1.2`) to arm it.

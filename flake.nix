@@ -81,6 +81,12 @@
               files = "\\.rs$";
               pass_filenames = false;
             };
+            version-check = {
+              enable = true;
+              entry = "./scripts/check-versions.sh";
+              files = "\\.(rs|toml)$";
+              pass_filenames = false;
+            };
           };
 
           # Development shell -> 'nix develop' or 'direnv allow'

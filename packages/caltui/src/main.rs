@@ -25,7 +25,8 @@ impl CalTui {
         let today = Local::now().date_naive();
         Self {
             theme: Theme::default(),
-            tabs: Tabs::new(vec!["Calendar".to_string()]).with_app_title("Calendar v0.1"),
+            tabs: Tabs::new(vec!["Calendar".to_string()])
+                .with_app_title(concat!("Calendar v", env!("CARGO_PKG_VERSION"))),
             year: today.year(),
             month: today.month(),
             selected_day: today.day(),

@@ -72,7 +72,7 @@ impl BtTui {
         };
 
         let tabs = Tabs::new(vec!["Available".to_string(), "Paired".to_string()])
-            .with_app_title("Bluetooth Manager v0.1");
+            .with_app_title(concat!("Bluetooth Manager v", env!("CARGO_PKG_VERSION")));
 
         Ok(Self {
             theme: Theme::default(),

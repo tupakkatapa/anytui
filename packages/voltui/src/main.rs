@@ -108,7 +108,7 @@ impl PwTui {
             tab_names.push("Apps".to_string());
             tab_names.push("Combine".to_string());
         }
-        let app_title = format!("Audio Manager v0.1 ({backend})");
+        let app_title = format!("Audio Manager v{} ({backend})", env!("CARGO_PKG_VERSION"));
 
         Ok(Self {
             theme: Theme::default(),

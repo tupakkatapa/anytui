@@ -59,6 +59,14 @@ struct PendingRefresh {
     ticks_remaining: u32,
 }
 
+/// What to do once a hardware-key sudo touch completes (or fails over to
+/// the password popup).
+#[derive(Debug, Clone)]
+enum PendingSudo {
+    Toggle { iface: String, bring_up: bool },
+    Scan,
+}
+
 struct NetTui {
     theme: Theme,
     tabs: Tabs,
@@ -78,6 +86,10 @@ struct NetTui {
     sudo_probe: Option<(bool, Instant)>,
     /// Background connect jobs; results drain in `tick`.
     worker: Worker<Result<String, String>>,
+    /// Background hardware-key (`pam_u2f`) sudo attempts; results drain in `tick`.
+    sudo_worker: Worker<Result<String, String>>,
+    /// Follow-up for the in-flight or failed-over sudo touch.
+    pending_sudo: Option<PendingSudo>,
 }
 
 impl NetTui {
@@ -86,8 +98,8 @@ impl NetTui {
 
         let backend = detect_wifi_backend();
         let app_title = match backend {
-            Some(b) => format!("Network Manager v0.1 ({b})"),
-            None => "Network Manager v0.1".to_string(),
+            Some(b) => format!("Network Manager v{} ({b})", env!("CARGO_PKG_VERSION")),
+            None => format!("Network Manager v{}", env!("CARGO_PKG_VERSION")),
         };
 
         Ok(Self {
@@ -126,6 +138,8 @@ impl NetTui {
             pending_ssid: String::new(),
             sudo_probe: None,
             worker: Worker::new(),
+            sudo_worker: Worker::new(),
+            pending_sudo: None,
         })
     }
 
@@ -225,13 +239,77 @@ impl NetTui {
                 self.pending_refresh.ticks_remaining = 3;
             }
             Err(SudoError::PasswordRequired) => {
-                self.input.clear();
-                self.mode = UiMode::SudoPassword {
-                    iface: iface.to_string(),
-                    bring_up,
-                };
+                // Prefer a hardware-key touch when the PAM stack has pam_u2f;
+                // the password popup remains the fallback.
+                if network::sudo_uses_u2f() {
+                    self.start_sudo_touch(PendingSudo::Toggle {
+                        iface: iface.to_string(),
+                        bring_up,
+                    });
+                } else {
+                    self.input.clear();
+                    self.mode = UiMode::SudoPassword {
+                        iface: iface.to_string(),
+                        bring_up,
+                    };
+                }
             }
             Err(e) => self.status = format!(" Error: {e}"),
+        }
+    }
+
+    /// Run the pending privileged action on the sudo worker, authenticating
+    /// via hardware-key touch; `poll_sudo_worker` handles the outcome.
+    fn start_sudo_touch(&mut self, pending: PendingSudo) {
+        if self.sudo_worker.busy() {
+            self.status = " Waiting for security key...".to_string();
+            return;
+        }
+        self.status = " Touch your security key...".to_string();
+        match &pending {
+            PendingSudo::Toggle { iface, bring_up } => {
+                let (iface, bring_up) = (iface.clone(), *bring_up);
+                self.sudo_worker.spawn(move || {
+                    network::toggle_interface_touch(&iface, bring_up).map_err(|e| e.to_string())
+                });
+            }
+            PendingSudo::Scan => {
+                self.sudo_worker.spawn(|| {
+                    network::run_with_sudo_touch("true", &[])
+                        .map(|_| "Authenticated".to_string())
+                        .map_err(|e| e.to_string())
+                });
+            }
+        }
+        self.pending_sudo = Some(pending);
+    }
+
+    /// Drain hardware-key sudo results: success runs the follow-up, failure
+    /// (no touch / timeout) falls back to the password popup.
+    fn poll_sudo_worker(&mut self) {
+        for msg in self.sudo_worker.poll() {
+            self.invalidate_sudo_probe();
+            let pending = self.pending_sudo.take();
+            if let Ok(m) = msg {
+                self.status = format!(" {m}");
+                match pending {
+                    Some(PendingSudo::Toggle { .. }) => {
+                        self.pending_refresh.ticks_remaining = 3;
+                    }
+                    Some(PendingSudo::Scan) => self.trigger_wifi_scan(),
+                    None => {}
+                }
+            } else {
+                self.input.clear();
+                self.status = " Key not touched — enter sudo password".to_string();
+                match pending {
+                    Some(PendingSudo::Toggle { iface, bring_up }) => {
+                        self.mode = UiMode::SudoPassword { iface, bring_up };
+                    }
+                    Some(PendingSudo::Scan) => self.mode = UiMode::SudoForScan,
+                    None => {}
+                }
+            }
         }
     }
 
@@ -494,6 +572,12 @@ impl NetTui {
             Span::raw("")
         };
 
+        let touch_indicator = if self.sudo_worker.busy() {
+            Span::styled(" [TOUCH KEY]", self.theme.warning())
+        } else {
+            Span::raw("")
+        };
+
         let status_block = Block::default()
             .borders(Borders::ALL)
             .border_type(Theme::BORDER_TYPE)
@@ -503,6 +587,7 @@ impl NetTui {
             sudo_indicator,
             scan_indicator,
             connect_indicator,
+            touch_indicator,
             Span::styled(self.status.clone(), status_style),
         ]))
         .block(status_block);
@@ -641,8 +726,12 @@ impl NetTui {
         if self.current_tab() == 1 && prev_tab != 1 && self.has_wifi_enabled() && !self.wifi.scanned
         {
             if needs_sudo() && !self.sudo_cached() {
-                self.input.clear();
-                self.mode = UiMode::SudoForScan;
+                if network::sudo_uses_u2f() {
+                    self.start_sudo_touch(PendingSudo::Scan);
+                } else {
+                    self.input.clear();
+                    self.mode = UiMode::SudoForScan;
+                }
             } else {
                 self.trigger_wifi_scan();
             }
@@ -674,6 +763,7 @@ impl App for NetTui {
 
     fn tick(&mut self) -> AppResult<()> {
         self.poll_worker();
+        self.poll_sudo_worker();
 
         // Handle pending refresh (tick-based delay for interface toggle)
         if self.pending_refresh.ticks_remaining > 0 {

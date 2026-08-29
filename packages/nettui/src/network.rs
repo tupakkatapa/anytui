@@ -146,6 +146,42 @@ pub fn run_with_sudo(
     run_with_password(program, args, pass)
 }
 
+/// True when the sudo PAM stack includes `pam_u2f` (hardware-key touch auth).
+pub fn sudo_uses_u2f() -> bool {
+    std::fs::read_to_string("/etc/pam.d/sudo").is_ok_and(|c| nettui::pam_has_u2f(&c))
+}
+
+/// Run a command under sudo relying on hardware-key (`pam_u2f`) touch.
+/// Stdin is closed immediately so password auth fails fast on EOF instead of
+/// hanging, while `pam_u2f` completes as soon as the key is touched.
+pub fn run_with_sudo_touch(program: &str, args: &[&str]) -> Result<String, SudoError> {
+    let mut child = Command::new(find_sudo())
+        .env("LC_ALL", "C")
+        .args(["-S", program])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| io_err(&e))?;
+    drop(child.stdin.take());
+
+    let output = child.wait_with_output().map_err(|e| io_err(&e))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        Err(SudoError::Command(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ))
+    }
+}
+
+/// Toggle an interface via hardware-key sudo auth (see [`run_with_sudo_touch`]).
+pub fn toggle_interface_touch(interface: &str, bring_up: bool) -> Result<String, SudoError> {
+    let action = if bring_up { "up" } else { "down" };
+    run_with_sudo_touch("networkctl", &[action, interface]).map(|_| format!("{interface} {action}"))
+}
+
 /// Run a command via `sudo -S`, feeding the password on stdin.
 fn run_with_password(program: &str, args: &[&str], pass: &str) -> Result<String, SudoError> {
     // LC_ALL=C: the password-rejection detection below matches English text.

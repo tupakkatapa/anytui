@@ -3,11 +3,10 @@
 }:
 let
   manifest = (lib.importTOML ./Cargo.toml).package;
-  workspaceManifest = (lib.importTOML ../../Cargo.toml).workspace.package;
 in
 pkgs.rustPlatform.buildRustPackage rec {
   pname = manifest.name;
-  inherit (workspaceManifest) version;
+  inherit (manifest) version;
 
   nativeBuildInputs = with pkgs; [
     pkg-config
