@@ -36,6 +36,12 @@ pub trait App {
     }
 }
 
+/// Restore the terminal to its normal state; safe to call multiple times.
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+}
+
 /// Run the TUI application event loop.
 ///
 /// # Errors
@@ -47,10 +53,17 @@ pub fn run<A: App>(mut app: A) -> AppResult<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    // Restore the terminal even when the app panics, so the shell isn't left
+    // in raw mode on the alternate screen with the panic message invisible.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
+
     let result = run_loop(&mut terminal, &mut app);
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    restore_terminal();
     terminal.show_cursor()?;
 
     result

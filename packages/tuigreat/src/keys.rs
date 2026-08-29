@@ -11,7 +11,7 @@ pub enum Action {
     Select,
     Back,
     // Jump navigation
-    Top,          // g, gg, 0, ^
+    Top,          // g, 0, ^
     Bottom,       // G, $
     PageUp,       // Ctrl+u (half page)
     PageDown,     // Ctrl+d (half page)
@@ -26,6 +26,10 @@ pub enum Action {
     // Yank/paste
     Yank,  // y
     Paste, // p
+    // Tabs
+    NextTab, // Tab
+    // Cancel current input/popup (Esc in input mode)
+    Cancel,
     // Other
     Help,
     Refresh,
@@ -56,6 +60,9 @@ impl KeyHandler {
 
             // Selection
             KeyCode::Enter => Action::Select,
+
+            // Tab switching
+            KeyCode::Tab | KeyCode::BackTab => Action::NextTab,
 
             // Jump navigation (vim style)
             KeyCode::Char('g' | '0' | '^') | KeyCode::Home => Action::Top,
@@ -97,7 +104,7 @@ impl KeyHandler {
             // Yank (vim style copy)
             KeyCode::Char('y') => Action::Yank,
 
-            // Jump to (focus/playing item)
+            // Jump forward to char (vim-style f)
             KeyCode::Char('f') => Action::JumpTo,
 
             // Paste (vim style + terminal paste)
@@ -122,11 +129,22 @@ impl KeyHandler {
     #[must_use]
     pub fn parse_input_mode(key: KeyEvent) -> Action {
         match key.code {
-            // Esc cancels/aborts input, Backspace deletes character
-            KeyCode::Esc => Action::Quit,
+            KeyCode::Esc => Action::Cancel,
             KeyCode::Backspace => Action::Back,
             KeyCode::Enter => Action::Select,
+            KeyCode::Tab | KeyCode::BackTab => Action::NextTab,
+            KeyCode::Left => Action::Left,
+            KeyCode::Right => Action::Right,
+            KeyCode::Home => Action::Top,
+            KeyCode::End => Action::Bottom,
+            KeyCode::Delete => Action::Delete,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Action::Quit,
+            KeyCode::Char('v' | 'V') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Action::Paste
+            }
+            // Other control chords are not text; swallow them so e.g. Ctrl+A
+            // doesn't insert a literal 'a' into a password.
+            KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => Action::None,
             KeyCode::Char(c) => Action::Char(c),
             _ => Action::None,
         }

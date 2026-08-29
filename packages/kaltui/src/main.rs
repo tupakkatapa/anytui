@@ -6,23 +6,33 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 use tuigreat::{
-    Action, App, AppResult, Theme, paste, status_line,
-    widgets::{HelpPopup, Tabs},
+    Action, App, AppResult, Theme, status_line,
+    widgets::{HelpPopup, Tabs, TextInput},
     yank,
 };
 
 const MAX_HISTORY: usize = 1000;
 
+/// Map a typed or pasted char to its expression equivalent; anything the
+/// evaluator can't consume is dropped ('x'/':' are common aliases for '*'/'/').
+fn remap_expr_char(c: char) -> Option<char> {
+    match c {
+        '0'..='9' | '.' | '+' | '-' | '*' | '/' | '^' | '(' | ')' | '\'' | ' ' => Some(c),
+        'x' | 'X' => Some('*'),
+        ':' => Some('/'),
+        _ => None,
+    }
+}
+
 struct CalcTui {
     theme: Theme,
     tabs: Tabs,
-    input: String,
+    input: TextInput,
     result: String,
     history: Vec<(String, String)>,
     history_state: ListState,
     show_help: bool,
     status: String,
-    focus: usize, // 0 = input, 1 = result (in calculator tab)
 }
 
 impl CalcTui {
@@ -31,13 +41,12 @@ impl CalcTui {
             theme: Theme::default(),
             tabs: Tabs::new(vec!["Calculator".to_string(), "History".to_string()])
                 .with_app_title("Calculator v0.1"),
-            input: String::new(),
+            input: TextInput::new(false),
             result: String::new(),
             history: Vec::new(),
             history_state: ListState::default(),
             show_help: false,
             status: String::new(),
-            focus: 0,
         }
     }
 
@@ -51,20 +60,19 @@ impl CalcTui {
             return;
         }
 
-        match parse_and_eval(&self.input) {
-            Ok(value) => {
-                if value.is_finite() {
-                    self.result = format_number(value);
-                    self.history.push((self.input.clone(), self.result.clone()));
-                    if self.history.len() > MAX_HISTORY {
-                        self.history.drain(0..(self.history.len() - MAX_HISTORY));
-                    }
-                    self.input.clear();
-                    self.status = " Calculated".to_string();
-                } else {
-                    self.result = "Error".to_string();
-                    self.status = " Error: Invalid result".to_string();
+        match parse_and_eval(self.input.value()) {
+            Ok(value) if value.is_finite() => {
+                self.result = format_number(value);
+                let expr = self.input.take();
+                self.history.push((expr, self.result.clone()));
+                if self.history.len() > MAX_HISTORY {
+                    self.history.drain(0..(self.history.len() - MAX_HISTORY));
                 }
+                self.status = " Calculated".to_string();
+            }
+            Ok(_) => {
+                self.result = "Error".to_string();
+                self.status = " Error: Invalid result".to_string();
             }
             Err(e) => {
                 self.result.clear();
@@ -73,80 +81,124 @@ impl CalcTui {
         }
     }
 
-    fn handle_char(&mut self, c: char) {
-        // Only accept input when on calculator tab and focused on input
-        if self.current_tab() != 0 || self.focus != 0 {
-            return;
-        }
+    /// Input-mode character dispatch on the calculator tab: valid expression
+    /// characters edit the field, a few command characters keep working, and
+    /// everything else is ignored (quit is Ctrl+C here).
+    fn handle_calc_char(&mut self, c: char) {
         match c {
-            '0'..='9' | '.' | '+' | '-' | '*' | '/' | '^' | '(' | ')' | '\'' => {
-                self.input.push(c);
-                self.status.clear();
-            }
-            // Space (only if not at start and previous char isn't space)
-            ' ' => {
-                if !self.input.is_empty() && !self.input.ends_with(' ') {
-                    self.input.push(' ');
-                }
-            }
-            // Alternative operators
-            ':' => {
-                self.input.push('/');
-                self.status.clear();
-            }
-            'x' | 'X' => {
-                self.input.push('*');
-                self.status.clear();
-            }
-            // Calculate
             '=' => self.evaluate(),
+            '?' => self.show_help = true,
+            'y' => self.yank_result(),
             _ => {
-                // Show error for invalid characters
-                self.status = format!(" Invalid input: '{c}'");
+                if let Some(mapped) = remap_expr_char(c) {
+                    self.input.apply(Action::Char(mapped));
+                    self.status.clear();
+                }
             }
         }
     }
 
-    fn do_paste(&mut self) {
-        if self.current_tab() != 0 || self.focus != 0 {
-            return;
+    fn handle_calc_action(&mut self, action: Action) -> bool {
+        match action {
+            // Ctrl+C. Must be handled before feeding the TextInput: its
+            // `apply` maps Quit to Cancelled, which would swallow the quit.
+            Action::Quit => return false,
+            Action::Char(c) => self.handle_calc_char(c),
+            Action::Cancel => {
+                self.input.clear();
+                self.result.clear();
+                self.status.clear();
+            }
+            Action::Select => self.evaluate(),
+            Action::NextTab => self.tabs.next(),
+            // Pasted text goes through the same expression filter as typing
+            Action::Paste => {
+                if let Some(text) = tuigreat::paste() {
+                    let expr: String = text.chars().filter_map(remap_expr_char).collect();
+                    self.input.paste_str(&expr);
+                    self.status.clear();
+                }
+            }
+            Action::Back
+            | Action::Delete
+            | Action::Left
+            | Action::Right
+            | Action::Top
+            | Action::Bottom => {
+                self.input.apply(action);
+            }
+            _ => {}
         }
+        true
+    }
 
-        let Some(text) = paste() else {
-            self.status = " Nothing to paste".to_string();
+    fn handle_history_action(&mut self, action: Action) -> bool {
+        match action {
+            Action::Quit => return false,
+            Action::Help => self.show_help = true,
+            Action::NextTab | Action::Right => self.tabs.next(),
+            Action::Left => self.tabs.previous(),
+            Action::Up => self.history_prev(),
+            Action::Down => self.history_next(),
+            Action::Top if !self.history.is_empty() => {
+                self.history_state.select(Some(0));
+            }
+            Action::Bottom if !self.history.is_empty() => {
+                self.history_state.select(Some(self.history.len() - 1));
+            }
+            Action::Select => self.recall_selected(),
+            Action::Yank => self.yank_selected_history(),
+            _ => {}
+        }
+        true
+    }
+
+    /// History entry for the current list selection (list renders newest
+    /// first, so the index is reversed).
+    fn selected_history(&self) -> Option<&(String, String)> {
+        self.history_state.selected().and_then(|i| {
+            self.history
+                .len()
+                .checked_sub(1 + i)
+                .and_then(|idx| self.history.get(idx))
+        })
+    }
+
+    /// Recall the selected history expression into the input field and
+    /// return to the calculator tab.
+    fn recall_selected(&mut self) {
+        let Some(expr) = self.selected_history().map(|(e, _)| e.clone()) else {
+            self.status = " Nothing to recall".to_string();
             return;
         };
+        self.input.set_value(&expr);
+        self.result.clear();
+        self.tabs.next();
+        self.status = format!(" Recalled: {expr}");
+    }
 
-        // Filter to only valid calculator characters
-        let filtered: String = text
-            .chars()
-            .filter(|c| {
-                matches!(
-                    c,
-                    '0'..='9'
-                        | '.'
-                        | '+'
-                        | '-'
-                        | '*'
-                        | '/'
-                        | '^'
-                        | '('
-                        | ')'
-                        | ' '
-                        | 'x'
-                        | 'X'
-                        | ':'
-                )
-            })
-            .map(|c| match c {
-                'x' | 'X' => '*',
-                ':' => '/',
-                _ => c,
-            })
-            .collect();
+    fn yank_result(&mut self) {
+        if self.result.is_empty() {
+            self.status = " Nothing to yank".to_string();
+            return;
+        }
+        if yank(&self.result) {
+            self.status = format!(" Yanked: {}", self.result);
+        } else {
+            self.status = " Yank failed".to_string();
+        }
+    }
 
-        self.input.push_str(&filtered);
-        self.status = format!(" Pasted: {filtered}");
+    fn yank_selected_history(&mut self) {
+        let Some(res) = self.selected_history().map(|(_, r)| r.clone()) else {
+            self.status = " Nothing to yank".to_string();
+            return;
+        };
+        if yank(&res) {
+            self.status = format!(" Yanked: {res}");
+        } else {
+            self.status = " Yank failed".to_string();
+        }
     }
 
     fn render_calculator_tab(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
@@ -158,34 +210,16 @@ impl CalcTui {
             ])
             .split(area);
 
-        // Input field
-        let input_border = if self.focus == 0 {
-            self.theme.border_focused()
-        } else {
-            self.theme.border()
-        };
-        let input = Paragraph::new(Line::from(vec![
-            Span::styled(&self.input, self.theme.normal()),
-            if self.focus == 0 {
-                Span::styled("_", self.theme.muted())
-            } else {
-                Span::raw("")
-            },
-        ]))
-        .block(
+        // Input field with a real cursor
+        let input = Paragraph::new(self.input.display_line(&self.theme)).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(Theme::BORDER_TYPE)
-                .border_style(input_border),
+                .border_style(self.theme.border_focused()),
         );
         frame.render_widget(input, calc_chunks[0]);
 
         // Result field
-        let result_border = if self.focus == 1 {
-            self.theme.border_focused()
-        } else {
-            self.theme.border()
-        };
         let result_style = if self.result.is_empty() {
             self.theme.muted()
         } else {
@@ -195,7 +229,7 @@ impl CalcTui {
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(Theme::BORDER_TYPE)
-                .border_style(result_border),
+                .border_style(self.theme.border()),
         );
         frame.render_widget(result, calc_chunks[1]);
     }
@@ -225,43 +259,6 @@ impl CalcTui {
             .highlight_symbol(" > ");
 
         frame.render_stateful_widget(history, area, &mut self.history_state);
-    }
-
-    fn do_yank(&mut self) {
-        let text = match self.current_tab() {
-            0 => {
-                // Yank based on focus: input if focus=0, result if focus=1
-                if self.focus == 0 {
-                    self.input.clone()
-                } else {
-                    self.result.clone()
-                }
-            }
-            1 => self
-                .history_state
-                .selected()
-                .and_then(|i| {
-                    if i < self.history.len() {
-                        self.history.get(self.history.len() - 1 - i)
-                    } else {
-                        None
-                    }
-                })
-                .map(|(_, r)| r.clone())
-                .unwrap_or_default(),
-            _ => String::new(),
-        };
-
-        if text.is_empty() {
-            self.status = " Nothing to yank".to_string();
-            return;
-        }
-
-        if yank(&text) {
-            self.status = format!(" Yanked: {text}");
-        } else {
-            self.status = " Yank failed".to_string();
-        }
     }
 
     fn history_next(&mut self) {
@@ -308,92 +305,31 @@ impl App for CalcTui {
         &self.theme
     }
 
+    fn input_mode(&self) -> bool {
+        // Calculator tab types into the expression field; History tab uses
+        // normal-mode navigation keys.
+        self.current_tab() == 0
+    }
+
     fn handle_action(&mut self, action: Action) -> AppResult<bool> {
         if self.show_help {
-            if matches!(action, Action::Help | Action::Back | Action::Quit) {
+            // Calc tab delivers input-mode actions ('?' arrives as a raw
+            // char, Esc as Cancel); History tab delivers normal-mode ones.
+            if matches!(
+                action,
+                Action::Help | Action::Back | Action::Quit | Action::Cancel | Action::Char('?')
+            ) {
                 self.show_help = false;
             }
             return Ok(true);
         }
 
-        match action {
-            Action::Quit => return Ok(false),
-            Action::Help => self.show_help = true,
-            Action::Left => self.tabs.previous(),
-            Action::Right => self.tabs.next(),
-            Action::Select => {
-                if self.current_tab() == 0 {
-                    self.evaluate();
-                }
-            }
-            Action::Back => {
-                if self.current_tab() == 0 && !self.input.is_empty() {
-                    self.input.pop();
-                    self.status.clear();
-                }
-            }
-            Action::Up => match self.current_tab() {
-                0 => {
-                    if self.focus > 0 {
-                        self.focus -= 1;
-                    }
-                }
-                1 => self.history_prev(),
-                _ => {}
-            },
-            Action::Down => match self.current_tab() {
-                0 => {
-                    if self.focus < 1 {
-                        self.focus += 1;
-                    }
-                }
-                1 => self.history_next(),
-                _ => {}
-            },
-            Action::Top => {
-                if self.current_tab() == 0 && self.focus == 0 {
-                    // In calculator input, '0' should be a digit (tuigreat maps 0 to Top)
-                    self.input.push('0');
-                    self.status.clear();
-                } else if self.current_tab() == 1 && !self.history.is_empty() {
-                    self.history_state.select(Some(0));
-                }
-            }
-            Action::Bottom => {
-                if self.current_tab() == 1 && !self.history.is_empty() {
-                    self.history_state.select(Some(self.history.len() - 1));
-                }
-            }
-            Action::Yank => self.do_yank(),
-            Action::Char(c) => self.handle_char(c),
-            // These are captured by keybindings, remap to operators
-            Action::VolumeUp => {
-                if self.current_tab() == 0 && self.focus == 0 {
-                    self.input.push('+');
-                    self.status.clear();
-                }
-            }
-            Action::VolumeDown => {
-                if self.current_tab() == 0 && self.focus == 0 {
-                    self.input.push('-');
-                    self.status.clear();
-                }
-            }
-            Action::Search => {
-                if self.current_tab() == 0 && self.focus == 0 {
-                    self.input.push('/');
-                    self.status.clear();
-                }
-            }
-            Action::Delete => {
-                self.input.clear();
-                self.result.clear();
-                self.status = " Cleared".to_string();
-            }
-            Action::Paste => self.do_paste(),
-            _ => {}
-        }
-        Ok(true)
+        let keep_running = if self.current_tab() == 0 {
+            self.handle_calc_action(action)
+        } else {
+            self.handle_history_action(action)
+        };
+        Ok(keep_running)
     }
 
     fn render(&mut self, frame: &mut Frame) {
@@ -426,15 +362,18 @@ impl App for CalcTui {
 
         if self.show_help {
             let bindings = [
-                ("h/l", "Switch tab"),
-                ("0-9", "Digits"),
-                ("+-*/ x :", "Operators"),
-                ("^ ()", "Power, parens"),
-                ("p", "Paste"),
-                ("y", "Yank (copy)"),
-                ("= / Enter", "Calculate"),
-                ("d", "Clear all"),
-                ("q", "Quit"),
+                ("Tab", "Switch tab"),
+                ("0-9 .", "Digits"),
+                ("+ - * / ( )", "Operators, parens"),
+                ("^", "Power"),
+                ("Enter", "Calculate"),
+                ("Esc", "Clear input and result"),
+                ("Arrows/Home/End", "Move cursor"),
+                ("Ctrl+V", "Paste"),
+                ("y", "Yank result"),
+                ("j/k, Enter", "History: navigate, recall"),
+                ("q", "Quit (History tab)"),
+                ("Ctrl+C", "Quit"),
             ];
             HelpPopup::render(frame, &bindings, &self.theme);
         }

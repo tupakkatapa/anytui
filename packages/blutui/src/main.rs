@@ -1,5 +1,7 @@
 mod bluetooth;
 
+use std::time::{Duration, Instant};
+
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout},
@@ -7,16 +9,19 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph},
 };
 use tuigreat::{
-    Action, App, AppResult, StatusLevel, Theme,
+    Action, App, AppResult, StatusLevel, Theme, Worker,
     widgets::{HelpPopup, SearchDirection, SearchPopup, SelectableList, Tabs, centered_rect},
     yank,
 };
 
 use bluetooth::{
-    Device, confirm_passkey, connect_device, disconnect_device, get_available_devices,
-    get_controller_info, get_paired_devices, get_pending_passkey, remove_device, restart_discovery,
-    scan, set_power, start_pairing,
+    Device, PairEvent, cancel_pairing, cleanup, confirm_passkey, connect_device, disconnect_device,
+    get_available_devices, get_controller_info, get_paired_devices, poll_pairing, remove_device,
+    restart_discovery, scan, set_power, start_pairing,
 };
+
+/// Give up on a pairing attempt after this long without a terminal event.
+const PAIRING_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 enum UiMode {
@@ -45,8 +50,11 @@ struct BtTui {
     // Pairing state
     pairing_in_progress: bool,
     pairing_device: String,
+    pairing_started: Option<Instant>,
     // PIN value for confirmation
     pin_value: String,
+    // Background connect (bluetoothctl connect can take ~10s)
+    connect_worker: Worker<Result<String, String>>,
 }
 
 impl BtTui {
@@ -73,11 +81,15 @@ impl BtTui {
                 let connected = if d.connected { "*" } else { " " };
                 let icon = device_icon(&d.icon);
                 format!("{} {} {}", connected, icon, d.name)
-            }),
+            })
+            .with_empty_text("No paired devices")
+            .with_key_fn(|d| d.address.clone()),
             available: SelectableList::new(available, |d| {
                 let icon = device_icon(&d.icon);
                 format!("  {} {}", icon, d.name)
-            }),
+            })
+            .with_empty_text("No devices — r to scan")
+            .with_key_fn(|d| d.address.clone()),
             mode: UiMode::default(),
             status: if scanning {
                 " Scanning...".to_string()
@@ -93,7 +105,9 @@ impl BtTui {
             paired_tick: 0,
             pairing_in_progress: false,
             pairing_device: String::new(),
+            pairing_started: None,
             pin_value: String::new(),
+            connect_worker: Worker::new(),
         })
     }
 
@@ -101,8 +115,14 @@ impl BtTui {
         self.tabs.selected()
     }
 
-    fn refresh(&mut self) -> AppResult<()> {
-        let (powered, _) = get_controller_info()?;
+    fn refresh(&mut self) {
+        let (powered, _) = match get_controller_info() {
+            Ok(info) => info,
+            Err(e) => {
+                self.status = format!(" Error: {e}");
+                return;
+            }
+        };
         self.controller_powered = powered;
 
         let paired = get_paired_devices().unwrap_or_default();
@@ -116,18 +136,24 @@ impl BtTui {
         } else {
             " Bluetooth OFF".to_string()
         };
-        Ok(())
     }
 
-    fn toggle_power(&mut self) -> AppResult<()> {
+    fn toggle_power(&mut self) {
         let turning_on = !self.controller_powered;
-        set_power(turning_on)?;
-        self.refresh()?;
+        // Stop the scanner before cutting power so no child is left behind
+        if !turning_on && self.scanning {
+            self.scanning = false;
+            scan(false);
+        }
+        if let Err(e) = set_power(turning_on) {
+            self.status = format!(" Error: {e}");
+            return;
+        }
+        self.refresh();
         // Start scanning when turning on
         if turning_on && self.controller_powered {
             self.start_scan();
         }
-        Ok(())
     }
 
     fn start_scan(&mut self) {
@@ -136,81 +162,124 @@ impl BtTui {
         scan(true);
     }
 
-    fn stop_scan(&mut self) -> AppResult<()> {
+    fn stop_scan(&mut self) {
         self.scanning = false;
         scan(false);
-        self.refresh()
+        self.refresh();
     }
 
-    fn connect_selected(&mut self) -> AppResult<()> {
+    fn connect_selected(&mut self) {
         if !self.controller_powered {
             self.status = " Bluetooth is off".to_string();
-            return Ok(());
+            return;
         }
         match self.current_tab() {
-            0 => {
-                // Available tab - pair
-                if let Some(device) = self.available.selected() {
-                    self.pairing_device = device.name.clone();
-                    self.pairing_in_progress = true;
-                    self.status = format!(" Pairing with {}...", device.name);
-                    start_pairing(&device.address)?;
-                }
-            }
-            1 => {
-                // Paired tab - connect/disconnect
-                if let Some(device) = self.paired.selected() {
-                    let addr = device.address.clone();
-                    let name = device.name.clone();
-                    if device.connected {
-                        disconnect_device(&addr)?;
-                        self.refresh()?;
-                        self.status = format!(" Disconnected from {name}");
-                    } else {
-                        connect_device(&addr)?;
-                        self.refresh()?;
-                        self.status = format!(" Connecting to {name}...");
-                    }
-                }
-            }
+            0 => self.pair_selected(),
+            1 => self.toggle_connection_selected(),
             _ => {}
         }
-        Ok(())
     }
 
-    fn confirm_pin(&mut self) -> AppResult<()> {
+    /// Available tab: start pairing with the selected device.
+    fn pair_selected(&mut self) {
+        if self.pairing_in_progress {
+            self.status = " Pairing already in progress".to_string();
+            return;
+        }
+        let Some((addr, name)) = self
+            .available
+            .selected()
+            .map(|d| (d.address.clone(), d.name.clone()))
+        else {
+            return;
+        };
+        match start_pairing(&addr) {
+            Ok(()) => {
+                self.pairing_device.clone_from(&name);
+                self.pairing_in_progress = true;
+                self.pairing_started = Some(Instant::now());
+                self.status = format!(" Pairing with {name}...");
+            }
+            Err(e) => self.status = format!(" Error: {e}"),
+        }
+    }
+
+    /// Paired tab: connect (in the background) or disconnect.
+    fn toggle_connection_selected(&mut self) {
+        let Some((addr, name, connected)) = self
+            .paired
+            .selected()
+            .map(|d| (d.address.clone(), d.name.clone(), d.connected))
+        else {
+            return;
+        };
+        if connected {
+            match disconnect_device(&addr) {
+                Ok(()) => {
+                    self.refresh();
+                    self.status = format!(" Disconnected from {name}");
+                }
+                Err(e) => self.status = format!(" Failed to disconnect: {e}"),
+            }
+        } else {
+            if self.connect_worker.busy() {
+                self.status = " Connection already in progress".to_string();
+                return;
+            }
+            self.status = format!(" Connecting to {name}...");
+            self.connect_worker
+                .spawn(move || connect_device(&addr).map(|()| format!("Connected to {name}")));
+        }
+    }
+
+    fn confirm_pin(&mut self) {
         confirm_passkey(true);
-        self.status = format!(" Paired with {}", self.pairing_device);
         self.mode = UiMode::Normal;
         self.pin_value.clear();
-        self.pairing_in_progress = false;
-        self.pairing_device.clear();
-        self.refresh()?;
-        Ok(())
+        // Pairing stays in progress; the truthful result (success/failure/
+        // timeout) arrives via poll_pairing() in tick.
+        self.status = format!(" Pairing with {}...", self.pairing_device);
     }
 
     fn reject_pin(&mut self) {
         confirm_passkey(false);
-        self.status = " Pairing cancelled".to_string();
-        self.mode = UiMode::Normal;
-        self.pin_value.clear();
-        self.pairing_in_progress = false;
-        self.pairing_device.clear();
+        self.finish_pairing(" Pairing cancelled".to_string());
     }
 
-    fn remove_selected(&mut self) -> AppResult<()> {
+    /// Reset all pairing state and show the final status.
+    fn finish_pairing(&mut self, status: String) {
+        self.pairing_in_progress = false;
+        self.pairing_started = None;
+        self.pairing_device.clear();
+        self.pin_value.clear();
+        if self.mode == UiMode::PinConfirm {
+            self.mode = UiMode::Normal;
+        }
+        self.status = status;
+    }
+
+    fn remove_selected(&mut self) {
         if !self.controller_powered {
             self.status = " Bluetooth is off".to_string();
-            return Ok(());
+            return;
         }
-        if self.current_tab() == 1
-            && let Some(device) = self.paired.selected()
-        {
-            remove_device(&device.address)?;
-            self.status = format!(" Removed {}", device.name);
-            self.refresh()?;
+        if self.current_tab() != 1 {
+            return;
         }
-        Ok(())
+        let Some((addr, name)) = self
+            .paired
+            .selected()
+            .map(|d| (d.address.clone(), d.name.clone()))
+        else {
+            return;
+        };
+        match remove_device(&addr) {
+            Ok(()) => {
+                self.refresh();
+                self.status = format!(" Removed {name}");
+            }
+            Err(e) => self.status = format!(" Failed to remove: {e}"),
+        }
     }
 
     fn focused_list(&mut self) -> &mut SelectableList<Device> {
@@ -287,6 +356,48 @@ impl BtTui {
         }
     }
 
+    /// Drain finished background connects into the status bar.
+    fn poll_connect_worker(&mut self) {
+        for result in self.connect_worker.poll() {
+            match result {
+                Ok(msg) => {
+                    self.refresh();
+                    self.status = format!(" {msg}");
+                }
+                Err(e) => self.status = format!(" Failed to connect: {e}"),
+            }
+        }
+    }
+
+    /// Advance the pairing state machine: timeout, passkey prompt, result.
+    fn poll_pairing_state(&mut self) {
+        if !self.pairing_in_progress {
+            return;
+        }
+        if self
+            .pairing_started
+            .is_some_and(|t| t.elapsed() > PAIRING_TIMEOUT)
+        {
+            cancel_pairing();
+            self.finish_pairing(" Pairing timed out".to_string());
+            return;
+        }
+        match poll_pairing() {
+            PairEvent::PasskeyRequest(pin) if self.mode != UiMode::PinConfirm => {
+                self.pin_value = pin;
+                self.mode = UiMode::PinConfirm;
+                self.status = format!(" Confirm PIN for {}", self.pairing_device);
+            }
+            PairEvent::Success => {
+                let device = self.pairing_device.clone();
+                self.refresh();
+                self.finish_pairing(format!(" Paired with {device}"));
+            }
+            PairEvent::Failed(msg) => self.finish_pairing(format!(" Pairing failed: {msg}")),
+            PairEvent::PasskeyRequest(_) | PairEvent::None => {}
+        }
+    }
+
     fn render_pin_popup(&self, frame: &mut Frame) {
         let area = centered_rect(40, 7, frame.area());
         frame.render_widget(Clear, area);
@@ -332,6 +443,104 @@ impl BtTui {
             self.status = " Nothing to yank".to_string();
         }
     }
+
+    fn handle_jump(&mut self, action: Action, forward: bool) {
+        if let Action::Char(c) = action {
+            let found = self.focused_list().jump_to_char(c, forward);
+            self.status = if found {
+                format!(" Jumped to '{c}'")
+            } else {
+                format!(" No match for '{c}'")
+            };
+        } else {
+            self.status = " Jump cancelled".to_string();
+        }
+        self.mode = UiMode::Normal;
+    }
+
+    fn handle_search(&mut self, action: Action) {
+        match action {
+            Action::Back => {
+                if self.focused_search_query().is_empty() {
+                    self.clear_search();
+                } else {
+                    self.search_pop();
+                }
+            }
+            Action::Quit | Action::Cancel => self.clear_search(),
+            Action::Select => {
+                self.mode = UiMode::Normal;
+                if let Some((cur, total)) = self.focused_match_info() {
+                    self.status = format!(" Match {cur}/{total}");
+                }
+            }
+            Action::Char(c) => self.search_push(c),
+            _ => {}
+        }
+    }
+
+    fn handle_pin_confirm(&mut self, action: Action) {
+        match action {
+            Action::Select => self.confirm_pin(),
+            Action::Quit | Action::Back | Action::Cancel => self.reject_pin(),
+            _ => {}
+        }
+    }
+
+    /// Normal-mode dispatch; returns `false` to quit.
+    fn handle_normal(&mut self, action: Action) -> bool {
+        match action {
+            Action::Quit => {
+                self.scanning = false;
+                cleanup();
+                return false;
+            }
+            Action::Help => self.mode = UiMode::Help,
+            Action::Refresh => {
+                if self.scanning {
+                    self.stop_scan();
+                } else {
+                    self.start_scan();
+                }
+            }
+            Action::Down => self.focused_list().next(),
+            Action::Up => self.focused_list().previous(),
+            Action::Left => self.tabs.previous(),
+            Action::Right | Action::NextTab => self.tabs.next(),
+            Action::Top => self.focused_list().first(),
+            Action::Bottom => self.focused_list().last(),
+            Action::Select => self.connect_selected(),
+            Action::Char('P') => self.toggle_power(),
+            Action::Delete if self.current_tab() == 1 => self.remove_selected(),
+            // Esc while pairing cancels the attempt
+            Action::Back if self.pairing_in_progress => {
+                cancel_pairing();
+                self.finish_pairing(" Pairing cancelled".to_string());
+            }
+            // Page navigation
+            Action::PageUp => self.half_page_up(),
+            Action::PageDown => self.half_page_down(),
+            Action::FullPageUp => self.full_page_up(),
+            Action::FullPageDown => self.full_page_down(),
+            // Search
+            Action::Search => self.start_search(SearchDirection::Forward),
+            Action::SearchNext => self.next_match(),
+            Action::SearchPrev => self.prev_match(),
+            // Yank
+            Action::Yank => self.yank_selected(),
+            // Jump to char (vim-style f/F)
+            Action::JumpTo => {
+                self.mode = UiMode::Jump { forward: true };
+                self.status = " Jump to: ".to_string();
+            }
+            Action::JumpBack => {
+                self.mode = UiMode::Jump { forward: false };
+                self.status = " Jump back to: ".to_string();
+            }
+            _ => {}
+        }
+        true
+    }
 }
 
 fn device_icon(icon: &str) -> &str {
@@ -361,15 +570,10 @@ impl App for BtTui {
     }
 
     fn tick(&mut self) -> AppResult<()> {
-        // Check for pending passkey during pairing (non-blocking channel poll)
-        if self.pairing_in_progress
-            && self.mode != UiMode::PinConfirm
-            && let Some(passkey) = get_pending_passkey()
-        {
-            self.pin_value = passkey;
-            self.mode = UiMode::PinConfirm;
-            self.status = format!(" Confirm PIN for {}", self.pairing_device);
-        }
+        // Background connect results and pairing progress are polled in
+        // every mode so popups can't stall them.
+        self.poll_connect_worker();
+        self.poll_pairing_state();
 
         // Skip blocking refreshes during popups/input to keep UI responsive
         if self.mode != UiMode::Normal {
@@ -397,7 +601,7 @@ impl App for BtTui {
                 let available = get_available_devices().unwrap_or_default();
                 let count = available.len();
                 self.available.set_items(available);
-                if !self.pairing_in_progress {
+                if !self.pairing_in_progress && !self.connect_worker.busy() {
                     self.status = format!(" Scanning... ({count} found)");
                 }
             }
@@ -412,138 +616,36 @@ impl App for BtTui {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn handle_action(&mut self, action: Action) -> AppResult<bool> {
         // Jump mode - waiting for character
         if let UiMode::Jump { forward } = self.mode {
-            match action {
-                Action::Char(c) => {
-                    let found = if self.current_tab() == 0 {
-                        self.available.jump_to_char(c, forward)
-                    } else {
-                        self.paired.jump_to_char(c, forward)
-                    };
-                    self.status = if found {
-                        format!(" Jumped to '{c}'")
-                    } else {
-                        format!(" No match for '{c}'")
-                    };
-                }
-                _ => {
-                    self.status = " Jump cancelled".to_string();
-                }
-            }
-            self.mode = UiMode::Normal;
+            self.handle_jump(action, forward);
             return Ok(true);
         }
 
         // Search mode
         if self.mode == UiMode::Search {
-            match action {
-                Action::Back => {
-                    if self.focused_search_query().is_empty() {
-                        self.clear_search();
-                    } else {
-                        self.search_pop();
-                    }
-                }
-                Action::Quit => self.clear_search(),
-                Action::Select => {
-                    self.mode = UiMode::Normal;
-                    if let Some((cur, total)) = self.focused_match_info() {
-                        self.status = format!(" Match {cur}/{total}");
-                    }
-                }
-                Action::Char(c) => self.search_push(c),
-                _ => {}
-            }
+            self.handle_search(action);
             return Ok(true);
         }
 
         // PIN confirmation mode
         if self.mode == UiMode::PinConfirm {
-            match action {
-                Action::Select => self.confirm_pin()?,
-                Action::Quit | Action::Back => self.reject_pin(),
-                _ => {}
-            }
+            self.handle_pin_confirm(action);
             return Ok(true);
         }
 
         if self.mode == UiMode::Help {
-            if matches!(action, Action::Help | Action::Back | Action::Quit) {
+            if matches!(
+                action,
+                Action::Help | Action::Back | Action::Quit | Action::Cancel
+            ) {
                 self.mode = UiMode::Normal;
             }
             return Ok(true);
         }
 
-        match action {
-            Action::Quit => {
-                if self.scanning {
-                    self.stop_scan()?;
-                }
-                return Ok(false);
-            }
-            Action::Help => self.mode = UiMode::Help,
-            Action::Refresh => {
-                if self.scanning {
-                    self.stop_scan()?;
-                } else {
-                    self.start_scan();
-                }
-            }
-            Action::Down => match self.current_tab() {
-                0 => self.available.next(),
-                1 => self.paired.next(),
-                _ => {}
-            },
-            Action::Up => match self.current_tab() {
-                0 => self.available.previous(),
-                1 => self.paired.previous(),
-                _ => {}
-            },
-            Action::Left => self.tabs.previous(),
-            Action::Right => self.tabs.next(),
-            Action::Top => match self.current_tab() {
-                0 => self.available.first(),
-                1 => self.paired.first(),
-                _ => {}
-            },
-            Action::Bottom => match self.current_tab() {
-                0 => self.available.last(),
-                1 => self.paired.last(),
-                _ => {}
-            },
-            Action::Select => self.connect_selected()?,
-            Action::Mute => self.toggle_power()?,
-            Action::Delete => {
-                if self.current_tab() == 1 {
-                    self.remove_selected()?;
-                }
-            }
-            // Page navigation
-            Action::PageUp => self.half_page_up(),
-            Action::PageDown => self.half_page_down(),
-            Action::FullPageUp => self.full_page_up(),
-            Action::FullPageDown => self.full_page_down(),
-            // Search
-            Action::Search => self.start_search(SearchDirection::Forward),
-            Action::SearchNext => self.next_match(),
-            Action::SearchPrev => self.prev_match(),
-            // Yank
-            Action::Yank => self.yank_selected(),
-            // Jump to char (vim-style f/F)
-            Action::JumpTo => {
-                self.mode = UiMode::Jump { forward: true };
-                self.status = " Jump to: ".to_string();
-            }
-            Action::JumpBack => {
-                self.mode = UiMode::Jump { forward: false };
-                self.status = " Jump back to: ".to_string();
-            }
-            _ => {}
-        }
-        Ok(true)
+        Ok(self.handle_normal(action))
     }
 
     fn render(&mut self, frame: &mut Frame) {
@@ -585,6 +687,12 @@ impl App for BtTui {
             Span::raw("")
         };
 
+        let connect_indicator = if self.connect_worker.busy() {
+            Span::styled("[CONNECTING]", self.theme.highlight())
+        } else {
+            Span::raw("")
+        };
+
         let status_block = Block::default()
             .borders(Borders::ALL)
             .border_type(Theme::BORDER_TYPE)
@@ -593,6 +701,7 @@ impl App for BtTui {
         let status = Paragraph::new(Line::from(vec![
             power_indicator,
             scan_indicator,
+            connect_indicator,
             Span::styled(self.status.clone(), status_style),
         ]))
         .block(status_block);
@@ -602,6 +711,7 @@ impl App for BtTui {
             let bindings = [
                 ("j/k", "Navigate up/down"),
                 ("h/l", "Switch panel"),
+                ("Tab", "Switch tab"),
                 ("g/G", "Top/Bottom"),
                 ("C-u/C-d", "Half page"),
                 ("C-b/C-f", "Full page"),
@@ -610,8 +720,9 @@ impl App for BtTui {
                 ("y", "Yank (copy)"),
                 ("f/F", "Jump to char"),
                 ("Enter", "Connect/Pair"),
+                ("Esc", "Cancel pairing"),
                 ("d", "Remove paired"),
-                ("m", "Toggle power"),
+                ("P", "Toggle adapter power"),
                 ("r", "Start/Stop scan"),
                 ("q", "Quit"),
             ];
@@ -636,5 +747,8 @@ impl App for BtTui {
 
 fn main() -> AppResult<()> {
     let app = BtTui::new()?;
-    tuigreat::app::run(app)
+    let result = tuigreat::app::run(app);
+    // Reap background children (scan + pairing agent) on every exit path
+    cleanup();
+    result
 }

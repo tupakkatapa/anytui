@@ -1,23 +1,29 @@
 mod backends;
 mod network;
 
+use std::time::{Duration, Instant};
+
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout},
-    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Paragraph},
 };
 use tuigreat::{
-    Action, App, AppResult, StatusLevel, Theme,
-    widgets::{HelpPopup, SearchDirection, SearchPopup, SelectableList, Tabs, centered_rect},
+    Action, App, AppResult, StatusLevel, Theme, Worker,
+    widgets::{
+        HelpPopup, InputEvent, SearchDirection, SearchPopup, SelectableList, Tabs, TextInput,
+    },
     yank,
 };
 
 use network::{
-    Interface, WifiBackend, WifiNetwork, detect_wifi_backend, get_interfaces, has_sudo_cached,
-    needs_sudo, toggle_interface,
+    Interface, SudoError, WifiBackend, WifiNetwork, detect_wifi_backend, get_interfaces,
+    has_sudo_cached, needs_sudo, toggle_interface,
 };
+
+/// Re-probe `sudo -n` at most this often.
+const SUDO_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Default)]
 enum UiMode {
@@ -65,11 +71,13 @@ struct NetTui {
     scan_tick: u32,
     iface_tick: u32,
     pending_refresh: PendingRefresh,
-    // WiFi password input
-    password_input: String,
+    /// Shared masked input for all password popups; `mode` decides whose submit runs.
+    input: TextInput,
     pending_ssid: String,
-    // Sudo password input
-    sudo_password: String,
+    /// Cached `sudo -n` probe result and when it was taken.
+    sudo_probe: Option<(bool, Instant)>,
+    /// Background connect jobs; results drain in `tick`.
+    worker: Worker<Result<String, String>>,
 }
 
 impl NetTui {
@@ -92,12 +100,16 @@ impl NetTui {
                     "{:<14} {:>10}  {:<12}  {}",
                     i.name, i.itype, i.oper_state, addr
                 )
-            }),
-            networks: SelectableList::new(vec![], |n| {
+            })
+            .with_empty_text("No interfaces found")
+            .with_key_fn(|i| i.name.clone()),
+            networks: SelectableList::new(vec![], |n: &WifiNetwork| {
                 let connected = if n.connected { "*" } else { " " };
                 let security = if n.secured { "WPA" } else { "   " };
                 format!("{} {:3}% {} {}", connected, n.signal, security, n.ssid)
-            }),
+            })
+            .with_empty_text("No networks — press r to scan")
+            .with_key_fn(|n| n.ssid.clone()),
             mode: UiMode::default(),
             status: String::new(),
             backend,
@@ -110,9 +122,10 @@ impl NetTui {
             scan_tick: 0,
             iface_tick: 0,
             pending_refresh: PendingRefresh::default(),
-            password_input: String::new(),
+            input: TextInput::new(true),
             pending_ssid: String::new(),
-            sudo_password: String::new(),
+            sudo_probe: None,
+            worker: Worker::new(),
         })
     }
 
@@ -127,9 +140,33 @@ impl NetTui {
             .any(|i| i.itype == "wlan" && i.oper_state != "off")
     }
 
-    fn refresh(&mut self) -> AppResult<()> {
-        self.interfaces.set_items(get_interfaces()?);
-        Ok(())
+    /// Cached `sudo -n` probe; re-checks at most every [`SUDO_PROBE_INTERVAL`].
+    fn sudo_cached(&mut self) -> bool {
+        if !needs_sudo() {
+            return true;
+        }
+        if let Some((value, at)) = self.sudo_probe
+            && at.elapsed() < SUDO_PROBE_INTERVAL
+        {
+            return value;
+        }
+        let value = has_sudo_cached();
+        self.sudo_probe = Some((value, Instant::now()));
+        value
+    }
+
+    /// Force a fresh probe after any sudo-using action.
+    fn invalidate_sudo_probe(&mut self) {
+        self.sudo_probe = None;
+    }
+
+    /// Refresh the interface list; on failure keep the previous list and
+    /// surface the error in the status bar.
+    fn refresh(&mut self) {
+        match get_interfaces() {
+            Ok(items) => self.interfaces.set_items(items),
+            Err(e) => self.status = format!(" Error: {e}"),
+        }
     }
 
     /// Phase 1: Trigger a Wi-Fi scan (non-blocking).
@@ -140,82 +177,101 @@ impl NetTui {
             self.wifi.scanning = true;
             self.wifi.scan_triggered = true;
             self.scan_tick = 0;
-            self.status = " Scanning...".to_string();
+            // Don't clobber " Connecting to ..." while a connect is in flight
+            if !self.worker.busy() {
+                self.status = " Scanning...".to_string();
+            }
         }
     }
 
     /// Phase 2: Fetch scan results (non-blocking, reads cached results).
+    /// On backend failure the previous list is kept and the error shown.
     fn fetch_wifi_networks(&mut self) {
         let Some(backend) = self.backend else { return };
-        if let Some(iface) = self.interfaces.items().iter().find(|i| i.itype == "wlan") {
-            let networks = backends::get_networks(backend, &iface.name).unwrap_or_default();
-            let count = networks.len();
-            self.networks.set_items(networks);
-            self.wifi.scanned = true;
-            self.wifi.scanning = false;
-            self.wifi.scan_triggered = false;
-            self.status = format!(" {count} networks found");
-        }
-    }
+        let Some(iface_name) = self
+            .interfaces
+            .items()
+            .iter()
+            .find(|i| i.itype == "wlan")
+            .map(|i| i.name.clone())
+        else {
+            return;
+        };
 
-    fn toggle_selected_interface(&mut self, password: Option<&str>) {
-        if let Some(iface) = self.interfaces.selected() {
-            let bring_up = iface.oper_state == "off";
-            let name = iface.name.clone();
+        self.wifi.scanned = true;
+        self.wifi.scanning = false;
+        self.wifi.scan_triggered = false;
 
-            match toggle_interface(&name, bring_up, password) {
-                Ok(result) => {
-                    self.status = format!(" {result}");
-                    // Schedule a refresh after a short delay (3 ticks = 300ms)
-                    self.pending_refresh.ticks_remaining = 3;
-                }
-                Err(e) if e.to_string() == "Sudo password required" => {
-                    // Show sudo password popup
-                    self.sudo_password.clear();
-                    self.mode = UiMode::SudoPassword {
-                        iface: name,
-                        bring_up,
-                    };
-                }
-                Err(e) => {
-                    self.status = format!(" Error: {e}");
+        match backends::get_networks(backend, &iface_name) {
+            Ok(networks) => {
+                let count = networks.len();
+                self.networks.set_items(networks);
+                if !self.worker.busy() {
+                    self.status = format!(" {count} networks found");
                 }
             }
+            Err(e) => self.status = format!(" Error: {e}"),
         }
     }
 
-    fn confirm_sudo_password(&mut self) {
-        if let UiMode::SudoPassword { iface, bring_up } = &self.mode {
-            let iface = iface.clone();
-            let bring_up = *bring_up;
-            let pass = self.sudo_password.clone();
-
-            match toggle_interface(&iface, bring_up, Some(&pass)) {
-                Ok(result) => {
-                    self.status = format!(" {result}");
-                    // Schedule a refresh after a short delay (3 ticks = 300ms)
-                    self.pending_refresh.ticks_remaining = 3;
-                }
-                Err(e) => {
-                    self.status = format!(" {e}");
-                }
+    /// Toggle an interface up/down, opening the sudo popup when needed.
+    fn apply_interface_toggle(&mut self, iface: &str, bring_up: bool, password: Option<&str>) {
+        let result = toggle_interface(iface, bring_up, password);
+        self.invalidate_sudo_probe();
+        match result {
+            Ok(msg) => {
+                self.status = format!(" {msg}");
+                // Schedule a refresh after a short delay (3 ticks = 300ms)
+                self.pending_refresh.ticks_remaining = 3;
             }
+            Err(SudoError::PasswordRequired) => {
+                self.input.clear();
+                self.mode = UiMode::SudoPassword {
+                    iface: iface.to_string(),
+                    bring_up,
+                };
+            }
+            Err(e) => self.status = format!(" Error: {e}"),
         }
-        self.mode = UiMode::Normal;
-        self.sudo_password.clear();
     }
 
-    fn cancel_sudo(&mut self) {
-        self.mode = UiMode::Normal;
-        self.sudo_password.clear();
-        self.status = " Cancelled".to_string();
+    fn toggle_selected_interface(&mut self) {
+        let Some(iface) = self.interfaces.selected() else {
+            return;
+        };
+        let bring_up = iface.oper_state == "off";
+        let name = iface.name.clone();
+        self.apply_interface_toggle(&name, bring_up, None);
     }
 
     fn selected_wifi_interface(&self) -> Option<&Interface> {
         self.interfaces.items().iter().find(|i| i.itype == "wlan")
     }
 
+    /// Spawn a background connect; the result lands in `tick` via the worker.
+    fn spawn_connect(&mut self, ssid: String, password: Option<String>) {
+        if self.worker.busy() {
+            self.status = " Connection already in progress".to_string();
+            return;
+        }
+        let Some(backend) = self.backend else { return };
+        let Some(iface) = self.selected_wifi_interface() else {
+            return;
+        };
+        let iface_name = iface.name.clone();
+
+        self.status = format!(" Connecting to {ssid}...");
+        self.worker.spawn(move || {
+            backends::connect_wifi(backend, &iface_name, &ssid, password.as_deref())
+                .map_err(|e| e.to_string())
+        });
+    }
+
     fn connect_to_network(&mut self) {
+        if self.worker.busy() {
+            self.status = " Connection already in progress".to_string();
+            return;
+        }
         let Some(network) = self.networks.selected() else {
             return;
         };
@@ -231,43 +287,84 @@ impl NetTui {
         if secured && !backends::has_stored_credentials(backend, &iface_name, &ssid) {
             // Secured network without stored credentials — prompt for password
             self.pending_ssid = ssid;
-            self.password_input.clear();
+            self.input.clear();
             self.mode = UiMode::PasswordInput;
             return;
         }
 
         // Open network or has stored credentials — connect directly
-        match backends::connect_wifi(backend, &iface_name, &ssid, None) {
-            Ok(msg) => {
-                self.status = format!(" {msg}");
-                self.pending_refresh.ticks_remaining = 5;
-            }
-            Err(e) => self.status = format!(" Failed: {e}"),
-        }
+        self.spawn_connect(ssid, None);
     }
 
-    fn confirm_wifi_password(&mut self) {
-        if let (Some(iface), Some(backend)) = (self.selected_wifi_interface(), self.backend) {
-            let ssid = self.pending_ssid.clone();
-            let pass = self.password_input.clone();
-            match backends::connect_wifi(backend, &iface.name, &ssid, Some(&pass)) {
-                Ok(msg) => {
-                    self.status = format!(" {msg}");
-                    self.pending_refresh.ticks_remaining = 5;
+    /// Drain finished background jobs into the status bar.
+    fn poll_worker(&mut self) {
+        for msg in self.worker.poll() {
+            match msg {
+                Ok(m) => {
+                    // Refresh lists so the connected marker / credentials
+                    // state is re-checked immediately.
+                    self.refresh();
+                    self.fetch_wifi_networks();
+                    self.status = format!(" {m}");
                 }
-                Err(e) => self.status = format!(" Failed: {e}"),
+                Err(e) => self.status = format!(" Error: {e}"),
             }
         }
-        self.mode = UiMode::Normal;
-        self.password_input.clear();
-        self.pending_ssid.clear();
     }
 
-    fn cancel_password(&mut self) {
-        self.mode = UiMode::Normal;
-        self.password_input.clear();
-        self.pending_ssid.clear();
-        self.status = " Cancelled".to_string();
+    /// Cache sudo credentials, then start the pending Wi-Fi scan.
+    fn authenticate_and_scan(&mut self, pass: &str) {
+        let result = network::run_with_sudo("true", &[], Some(pass));
+        self.invalidate_sudo_probe();
+        match result {
+            Ok(_) => {
+                self.status = " Authenticated".to_string();
+                self.trigger_wifi_scan();
+            }
+            Err(e) => self.status = format!(" Error: {e}"),
+        }
+    }
+
+    fn handle_input_popup_action(&mut self, action: Action) {
+        match self.input.apply(action) {
+            InputEvent::Submitted => self.submit_input(),
+            InputEvent::Cancelled => self.cancel_input(),
+            InputEvent::Edited | InputEvent::Ignored => {}
+        }
+    }
+
+    fn submit_input(&mut self) {
+        // Guard before consuming the field so a busy worker can't eat the
+        // typed password; the popup stays open for a retry.
+        if matches!(self.mode, UiMode::PasswordInput) && self.worker.busy() {
+            self.status = " Connection already in progress".to_string();
+            return;
+        }
+        let pass = self.input.take();
+        match std::mem::take(&mut self.mode) {
+            UiMode::PasswordInput => {
+                let ssid = std::mem::take(&mut self.pending_ssid);
+                self.spawn_connect(ssid, Some(pass));
+            }
+            UiMode::SudoPassword { iface, bring_up } => {
+                self.apply_interface_toggle(&iface, bring_up, Some(&pass));
+            }
+            UiMode::SudoForScan => self.authenticate_and_scan(&pass),
+            other => self.mode = other,
+        }
+    }
+
+    fn cancel_input(&mut self) {
+        self.input.clear();
+        match std::mem::take(&mut self.mode) {
+            UiMode::PasswordInput => {
+                self.pending_ssid.clear();
+                self.status = " Cancelled".to_string();
+            }
+            UiMode::SudoPassword { .. } => self.status = " Cancelled".to_string(),
+            UiMode::SudoForScan => self.tabs.previous(), // Go back to interfaces tab
+            other => self.mode = other,
+        }
     }
 
     fn start_search(&mut self, direction: SearchDirection) {
@@ -376,10 +473,10 @@ impl NetTui {
         }
     }
 
-    fn render_status_bar(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+    fn render_status_bar(&self, frame: &mut Frame, area: ratatui::layout::Rect, sudo_cached: bool) {
         let sudo_indicator = if !needs_sudo() {
             Span::styled(" [ROOT]", self.theme.success())
-        } else if has_sudo_cached() {
+        } else if sudo_cached {
             Span::styled(" [SUDO]", self.theme.highlight())
         } else {
             Span::styled(" [USER]", self.theme.muted())
@@ -387,6 +484,12 @@ impl NetTui {
 
         let scan_indicator = if self.wifi.scanning {
             Span::styled(" [SCAN]", self.theme.highlight())
+        } else {
+            Span::raw("")
+        };
+
+        let connect_indicator = if self.worker.busy() {
+            Span::styled(" [CONNECTING]", self.theme.highlight())
         } else {
             Span::raw("")
         };
@@ -399,6 +502,7 @@ impl NetTui {
         let status = Paragraph::new(Line::from(vec![
             sudo_indicator,
             scan_indicator,
+            connect_indicator,
             Span::styled(self.status.clone(), status_style),
         ]))
         .block(status_block);
@@ -413,101 +517,26 @@ impl NetTui {
         }
     }
 
-    fn render_password_popup(&self, frame: &mut Frame) {
-        let area = centered_rect(50, 7, frame.area());
-        frame.render_widget(Clear, area);
-
-        let block = Block::default()
-            .title(format!(" Password for {} ", self.pending_ssid))
-            .title_style(self.theme.title())
-            .borders(Borders::ALL)
-            .border_type(Theme::BORDER_TYPE)
-            .border_style(self.theme.border_focused());
-
-        let masked: String = "*".repeat(self.password_input.len());
-        let content = vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::raw(&masked),
-                Span::styled("_", Style::default().add_modifier(Modifier::SLOW_BLINK)),
-            ]),
-            Line::from(""),
-            Line::from(Span::styled(
-                "  [Enter] Connect  [Esc] Cancel",
-                self.theme.muted(),
-            )),
-        ];
-
-        let input = Paragraph::new(content).block(block);
-        frame.render_widget(input, area);
-    }
-
-    fn render_sudo_popup(&self, frame: &mut Frame) {
-        let area = centered_rect(50, 7, frame.area());
-        frame.render_widget(Clear, area);
-
-        let title = if let UiMode::SudoPassword { iface, bring_up } = &self.mode {
-            let action = if *bring_up { "up" } else { "down" };
-            format!(" Sudo: {action} {iface} ")
-        } else {
-            " Sudo Password ".to_string()
+    fn render_input_popup(&self, frame: &mut Frame) {
+        let (title, hint) = match &self.mode {
+            UiMode::PasswordInput => (
+                format!(" Password for {} ", self.pending_ssid),
+                "[Enter] Connect  [Ctrl+V] Paste  [Esc] Cancel",
+            ),
+            UiMode::SudoPassword { iface, bring_up } => {
+                let action = if *bring_up { "up" } else { "down" };
+                (
+                    format!(" Sudo: {action} {iface} "),
+                    "[Enter] Authenticate  [Ctrl+V] Paste  [Esc] Cancel",
+                )
+            }
+            UiMode::SudoForScan => (
+                " Sudo: Wi-Fi scan ".to_string(),
+                "[Enter] Authenticate  [Ctrl+V] Paste  [Esc] Cancel",
+            ),
+            _ => return,
         };
-
-        let block = Block::default()
-            .title(title)
-            .title_style(self.theme.title())
-            .borders(Borders::ALL)
-            .border_type(Theme::BORDER_TYPE)
-            .border_style(self.theme.border_focused());
-
-        let masked: String = "*".repeat(self.sudo_password.len());
-        let content = vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::raw(&masked),
-                Span::styled("_", Style::default().add_modifier(Modifier::SLOW_BLINK)),
-            ]),
-            Line::from(""),
-            Line::from(Span::styled(
-                "  [Enter] Authenticate  [Esc] Cancel",
-                self.theme.muted(),
-            )),
-        ];
-
-        let input = Paragraph::new(content).block(block);
-        frame.render_widget(input, area);
-    }
-
-    fn render_sudo_scan_popup(&self, frame: &mut Frame) {
-        let area = centered_rect(50, 7, frame.area());
-        frame.render_widget(Clear, area);
-
-        let block = Block::default()
-            .title(" Sudo: Wi-Fi scan ")
-            .title_style(self.theme.title())
-            .borders(Borders::ALL)
-            .border_type(Theme::BORDER_TYPE)
-            .border_style(self.theme.border_focused());
-
-        let masked: String = "*".repeat(self.sudo_password.len());
-        let content = vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::raw(&masked),
-                Span::styled("_", Style::default().add_modifier(Modifier::SLOW_BLINK)),
-            ]),
-            Line::from(""),
-            Line::from(Span::styled(
-                "  [Enter] Authenticate  [Esc] Cancel",
-                self.theme.muted(),
-            )),
-        ];
-
-        let input = Paragraph::new(content).block(block);
-        frame.render_widget(input, area);
+        self.input.render_popup(frame, &title, hint, &self.theme);
     }
 
     fn yank_selected(&mut self) {
@@ -537,7 +566,7 @@ impl NetTui {
                     self.search_pop();
                 }
             }
-            Action::Quit => self.clear_search(),
+            Action::Quit | Action::Cancel => self.clear_search(),
             Action::Select => {
                 self.mode = UiMode::Normal;
                 if let Some((cur, total)) = self.focused_match_info() {
@@ -549,66 +578,15 @@ impl NetTui {
         }
     }
 
-    fn handle_password_action(&mut self, action: Action) {
-        match action {
-            Action::Back => {
-                if self.password_input.is_empty() {
-                    self.cancel_password();
-                } else {
-                    self.password_input.pop();
-                }
-            }
-            Action::Quit => self.cancel_password(),
-            Action::Select => self.confirm_wifi_password(),
-            Action::Char(c) => self.password_input.push(c),
-            _ => {}
-        }
-    }
-
-    fn handle_sudo_action(&mut self, action: Action) {
-        match action {
-            Action::Back => {
-                if self.sudo_password.is_empty() {
-                    self.cancel_sudo();
-                } else {
-                    self.sudo_password.pop();
-                }
-            }
-            Action::Quit => self.cancel_sudo(),
-            Action::Select => self.confirm_sudo_password(),
-            Action::Char(c) => self.sudo_password.push(c),
-            _ => {}
-        }
-    }
-
-    fn handle_sudo_scan_action(&mut self, action: Action) {
-        match action {
-            Action::Back => {
-                if self.sudo_password.is_empty() {
-                    self.mode = UiMode::Normal;
-                    self.tabs.previous(); // Go back to interfaces tab
-                } else {
-                    self.sudo_password.pop();
-                }
-            }
-            Action::Quit => {
-                self.mode = UiMode::Normal;
-                self.tabs.previous();
-            }
-            Action::Select => self.confirm_sudo_for_scan(),
-            Action::Char(c) => self.sudo_password.push(c),
-            _ => {}
-        }
-    }
-
-    fn handle_normal_action(&mut self, action: Action) -> AppResult<bool> {
+    /// Returns `false` when the app should quit.
+    fn handle_normal_action(&mut self, action: Action) -> bool {
         let prev_tab = self.current_tab();
 
         match action {
-            Action::Quit => return Ok(false),
+            Action::Quit => return false,
             Action::Help => self.mode = UiMode::Help,
             Action::Refresh => {
-                self.refresh()?;
+                self.refresh();
                 if self.current_tab() == 1 {
                     self.trigger_wifi_scan();
                 }
@@ -624,7 +602,7 @@ impl NetTui {
                 _ => {}
             },
             Action::Left => self.tabs.previous(),
-            Action::Right => self.tabs.next(),
+            Action::Right | Action::NextTab => self.tabs.next(),
             Action::Top => match self.current_tab() {
                 0 => self.interfaces.first(),
                 1 => self.networks.first(),
@@ -636,7 +614,7 @@ impl NetTui {
                 _ => {}
             },
             Action::Select => match self.current_tab() {
-                0 => self.toggle_selected_interface(None),
+                0 => self.toggle_selected_interface(),
                 1 => self.connect_to_network(),
                 _ => {}
             },
@@ -662,31 +640,15 @@ impl NetTui {
         // Entering WiFi tab
         if self.current_tab() == 1 && prev_tab != 1 && self.has_wifi_enabled() && !self.wifi.scanned
         {
-            if needs_sudo() && !has_sudo_cached() {
-                self.sudo_password.clear();
+            if needs_sudo() && !self.sudo_cached() {
+                self.input.clear();
                 self.mode = UiMode::SudoForScan;
             } else {
                 self.trigger_wifi_scan();
             }
         }
 
-        Ok(true)
-    }
-
-    fn confirm_sudo_for_scan(&mut self) {
-        // Cache sudo credentials by running a simple command
-        let pass = self.sudo_password.clone();
-        match network::run_with_sudo("true", &[], Some(&pass)) {
-            Ok(_) => {
-                self.status = " Authenticated".to_string();
-                self.trigger_wifi_scan();
-            }
-            Err(e) => {
-                self.status = format!(" {e}");
-            }
-        }
-        self.mode = UiMode::Normal;
-        self.sudo_password.clear();
+        true
     }
 }
 
@@ -711,11 +673,13 @@ impl App for NetTui {
     }
 
     fn tick(&mut self) -> AppResult<()> {
+        self.poll_worker();
+
         // Handle pending refresh (tick-based delay for interface toggle)
         if self.pending_refresh.ticks_remaining > 0 {
             self.pending_refresh.ticks_remaining -= 1;
             if self.pending_refresh.ticks_remaining == 0 {
-                self.refresh()?;
+                self.refresh();
             }
         }
 
@@ -724,12 +688,15 @@ impl App for NetTui {
             self.iface_tick += 1;
             if self.iface_tick >= 30 {
                 self.iface_tick = 0;
-                self.refresh()?;
+                self.refresh();
             }
         }
 
-        // Two-phase non-blocking WiFi scan (only in Normal mode to avoid blocking input)
-        if self.current_tab() == 1 && self.has_wifi_enabled() && self.mode == UiMode::Normal {
+        // Two-phase non-blocking WiFi scan. Phase 2 advances regardless of
+        // the current tab/UI mode so a triggered scan always completes and
+        // [SCAN] can't wedge; only the auto-(re)trigger stays scoped to the
+        // Wi-Fi tab in Normal mode (it would otherwise race the sudo popup).
+        if self.wifi.available && self.has_wifi_enabled() {
             self.scan_tick += 1;
 
             if self.wifi.scan_triggered {
@@ -738,7 +705,10 @@ impl App for NetTui {
                 if self.scan_tick >= delay {
                     self.fetch_wifi_networks();
                 }
-            } else if !self.wifi.scanned || self.scan_tick >= 100 {
+            } else if self.current_tab() == 1
+                && self.mode == UiMode::Normal
+                && (!self.wifi.scanned || self.scan_tick >= 100)
+            {
                 // Phase 1: trigger scan
                 self.trigger_wifi_scan();
             }
@@ -775,16 +745,12 @@ impl App for NetTui {
                 self.handle_search_action(action);
                 Ok(true)
             }
-            UiMode::PasswordInput => {
-                self.handle_password_action(action);
-                Ok(true)
-            }
-            UiMode::SudoPassword { .. } => {
-                self.handle_sudo_action(action);
-                Ok(true)
-            }
-            UiMode::SudoForScan => {
-                self.handle_sudo_scan_action(action);
+            UiMode::PasswordInput | UiMode::SudoPassword { .. } | UiMode::SudoForScan => {
+                // Ctrl+C quits the app even from a popup; Esc merely cancels
+                if action == Action::Quit {
+                    return Ok(false);
+                }
+                self.handle_input_popup_action(action);
                 Ok(true)
             }
             UiMode::Help => {
@@ -793,12 +759,14 @@ impl App for NetTui {
                 }
                 Ok(true)
             }
-            UiMode::Normal => self.handle_normal_action(action),
+            UiMode::Normal => Ok(self.handle_normal_action(action)),
             UiMode::Jump { .. } => unreachable!("Jump mode handled before match"),
         }
     }
 
     fn render(&mut self, frame: &mut Frame) {
+        let sudo_cached = self.sudo_cached();
+
         let main_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -844,12 +812,12 @@ impl App for NetTui {
             _ => {}
         }
 
-        self.render_status_bar(frame, main_chunks[2]);
+        self.render_status_bar(frame, main_chunks[2], sudo_cached);
 
         if self.mode == UiMode::Help {
             let bindings = [
                 ("j/k", "Navigate"),
-                ("h/l", "Switch tab"),
+                ("h/l/Tab", "Switch tab"),
                 ("g/G", "Top/Bottom"),
                 ("C-u/C-d", "Half page"),
                 ("C-b/C-f", "Full page"),
@@ -874,17 +842,7 @@ impl App for NetTui {
             );
         }
 
-        if self.mode == UiMode::PasswordInput {
-            self.render_password_popup(frame);
-        }
-
-        if matches!(self.mode, UiMode::SudoPassword { .. }) {
-            self.render_sudo_popup(frame);
-        }
-
-        if self.mode == UiMode::SudoForScan {
-            self.render_sudo_scan_popup(frame);
-        }
+        self.render_input_popup(frame);
     }
 }
 

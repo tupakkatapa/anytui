@@ -78,9 +78,7 @@ pub fn parse_wpa_scan_results(output: &str, connected: Option<&str>) -> Vec<Wifi
         }
 
         let signal_dbm: i32 = parts[2].parse().unwrap_or(-100);
-        // Convert dBm to percentage (rough approximation)
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let signal = ((signal_dbm + 100).clamp(0, 100) * 100 / 70).clamp(0, 100) as u8;
+        let signal = dbm_to_percent(signal_dbm);
 
         let flags = parts[3];
         let secured = flags.contains("WPA") || flags.contains("WEP");
@@ -103,56 +101,64 @@ pub fn parse_wpa_scan_results(output: &str, connected: Option<&str>) -> Vec<Wifi
     networks
 }
 
-/// Parse iwctl network list output.
-/// Signal strength is shown as asterisks (* to ****).
+/// Parse iwctl `get-networks` output (expects ANSI-stripped input).
+///
+/// Data rows start after the second full-width dashed separator line
+/// (the column-header line sits between the two separators). The
+/// connected network is marked with a leading `>`; signal strength is a
+/// trailing run of asterisks (`*` to `****`).
 #[must_use]
 pub fn parse_iwctl_networks(output: &str, connected: Option<&str>) -> Vec<WifiNetwork> {
     let mut networks = Vec::new();
+    let mut in_data = false;
+    let mut header_count = 0;
 
     for line in output.lines() {
-        // Skip headers and separators
-        if line.contains("---") || line.trim().is_empty() || line.contains("Network name") {
+        if line.contains("----") {
+            header_count += 1;
+            if header_count >= 2 {
+                in_data = true;
+            }
             continue;
         }
 
-        // Connected networks start with '>'
-        let is_connected_line = line.starts_with('>');
-        let line = line.trim_start_matches('>').trim();
+        if !in_data {
+            continue;
+        }
 
-        // Parse: "SSID                Security   Signal"
-        // Signal is shown as asterisks
-        let asterisk_count = line.matches('*').count();
-        #[allow(clippy::cast_possible_truncation)]
-        let signal = ((asterisk_count * 25).min(100)) as u8;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
 
-        // Extract SSID (everything before the security column)
-        // Find where asterisks start and work backwards
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        let is_connected_indicator = trimmed.starts_with('>');
+        let line_clean = trimmed.trim_start_matches('>').trim_start();
+
+        // Signal strength: trailing asterisks (one star = 25%).
+        let signal_count = line_clean
+            .chars()
+            .rev()
+            .take_while(|c| *c == '*' || c.is_whitespace())
+            .filter(|c| *c == '*')
+            .count();
+        let signal = u8::try_from((signal_count * 25).min(100)).unwrap_or(100);
+
+        let without_signal = line_clean.trim_end_matches(|c: char| c == '*' || c.is_whitespace());
+        let parts: Vec<&str> = without_signal.split_whitespace().collect();
         if parts.len() < 2 {
             continue;
         }
 
-        // Last parts are signal (asterisks) and security
-        // SSID is everything else
-        let mut ssid_parts = Vec::new();
-        let mut found_security = false;
-        for part in &parts {
-            if *part == "open" || *part == "psk" || *part == "8021x" || part.contains('*') {
-                found_security = true;
-                continue;
-            }
-            if !found_security {
-                ssid_parts.push(*part);
-            }
-        }
+        // Last column is security; SSID is everything before it.
+        let security = parts.last().copied().unwrap_or("");
+        let secured = security != "open";
+        let ssid = parts[..parts.len() - 1].join(" ");
 
-        let ssid = ssid_parts.join(" ");
-        if ssid.is_empty() {
+        if ssid.is_empty() || ssid == "Network name" {
             continue;
         }
 
-        let secured = !line.contains("open");
-        let is_connected = is_connected_line || connected.is_some_and(|c| c == ssid);
+        let is_connected = is_connected_indicator || connected.is_some_and(|c| c == ssid);
 
         networks.push(WifiNetwork {
             ssid,
@@ -167,29 +173,11 @@ pub fn parse_iwctl_networks(output: &str, connected: Option<&str>) -> Vec<WifiNe
 
 /// Convert dBm signal strength to percentage (0-100).
 #[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub fn dbm_to_percent(dbm: i32) -> u8 {
-    ((dbm + 100).clamp(0, 100) * 100 / 70).clamp(0, 100) as u8
+    u8::try_from(((dbm + 100).clamp(0, 100) * 100 / 70).clamp(0, 100)).unwrap_or(100)
 }
 
-/// Strip ANSI escape sequences from a string.
-#[must_use]
-pub fn strip_ansi(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut in_escape = false;
-    for c in s.chars() {
-        if in_escape {
-            if c.is_ascii_alphabetic() {
-                in_escape = false;
-            }
-        } else if c == '\x1b' {
-            in_escape = true;
-        } else {
-            result.push(c);
-        }
-    }
-    result
-}
+pub use tuigreat::strip_ansi;
 
 /// Check if an SSID appears in iwctl known-networks output (already ANSI-stripped).
 #[must_use]

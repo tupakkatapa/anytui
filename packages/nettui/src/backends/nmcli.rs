@@ -2,6 +2,7 @@ use std::process::Command;
 use tuigreat::AppResult;
 
 use crate::network::WifiNetwork;
+use nettui::parse_nmcli_output;
 
 /// Ticks to wait after triggering scan before fetching results (~1000ms).
 pub const SCAN_DELAY_TICKS: u32 = 10;
@@ -28,11 +29,17 @@ pub fn get_networks(interface: &str) -> AppResult<Vec<WifiNetwork>> {
         ])
         .output()?;
 
-    if output.status.success() {
-        Ok(parse_nmcli_output(&String::from_utf8_lossy(&output.stdout)))
-    } else {
-        Ok(vec![])
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let msg = if stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        } else {
+            stderr
+        };
+        return Err(msg.into());
     }
+
+    Ok(parse_nmcli_output(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Check if `NetworkManager` has a saved connection for this SSID.
@@ -52,7 +59,7 @@ pub fn connect_wifi(interface: &str, ssid: &str, password: Option<&str>) -> AppR
     let mut args = vec!["dev", "wifi", "connect", ssid, "ifname", interface];
     if let Some(psk) = password {
         if psk.is_empty() {
-            return Ok(format!("'{ssid}' requires a password"));
+            return Err(format!("'{ssid}' requires a password").into());
         }
         args.extend(["password", psk]);
     }
@@ -62,67 +69,11 @@ pub fn connect_wifi(interface: &str, ssid: &str, password: Option<&str>) -> AppR
     if output.status.success() {
         Ok(format!("Connecting to {ssid}"))
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("Secrets were required") || stderr.contains("No suitable") {
-            Ok(format!("'{ssid}' requires a password"))
-        } else if stderr.is_empty() {
-            Ok(format!("Connecting to {ssid}"))
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err(format!("Failed to connect to {ssid}").into())
         } else {
-            Ok(format!("Failed: {}", stderr.trim()))
+            Err(stderr.into())
         }
     }
-}
-
-/// Parse nmcli -t output.
-/// Format: SSID:SIGNAL:SECURITY:ACTIVE (colon-separated, with \: escaping)
-fn parse_nmcli_output(output: &str) -> Vec<WifiNetwork> {
-    let mut networks = Vec::new();
-
-    for line in output.lines() {
-        let fields = split_escaped(line, ':');
-        if fields.len() < 4 {
-            continue;
-        }
-
-        let ssid = fields[0].clone();
-        if ssid.is_empty() {
-            continue;
-        }
-
-        let signal: u8 = fields[1].parse().unwrap_or(0);
-        let secured = !fields[2].is_empty() && fields[2] != "--";
-        let connected = fields[3] == "yes";
-
-        networks.push(WifiNetwork {
-            ssid,
-            signal,
-            secured,
-            connected,
-        });
-    }
-
-    networks
-}
-
-/// Split a string by delimiter, respecting backslash escaping.
-fn split_escaped(s: &str, delimiter: char) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut escape = false;
-
-    for c in s.chars() {
-        if escape {
-            current.push(c);
-            escape = false;
-        } else if c == '\\' {
-            escape = true;
-        } else if c == delimiter {
-            fields.push(current.clone());
-            current.clear();
-        } else {
-            current.push(c);
-        }
-    }
-    fields.push(current);
-    fields
 }

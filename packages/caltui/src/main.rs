@@ -225,8 +225,10 @@ impl App for CalTui {
                     self.selected_day = overflow.min(Self::days_in_month(self.year, self.month));
                 }
             }
-            Action::PageUp => self.prev_month(),
-            Action::PageDown => self.next_month(),
+            Action::PageUp | Action::FullPageUp => self.prev_month(),
+            Action::PageDown | Action::FullPageDown => self.next_month(),
+            // NextTab intentionally falls to the no-op wildcard: caltui has a
+            // single tab, and an explicit empty arm trips match_same_arms.
             Action::Top => self.prev_year(),
             Action::Bottom => self.next_year(),
             Action::Refresh => self.go_today(),
@@ -279,7 +281,7 @@ impl App for CalTui {
             let bindings = [
                 ("h/l", "Previous/next day"),
                 ("j/k", "Next/previous week"),
-                ("Ctrl+u/d", "Previous/next month"),
+                ("Ctrl+u/d, PgUp/PgDn", "Previous/next month"),
                 ("g/G", "Previous/next year"),
                 ("r", "Go to today"),
                 ("q", "Quit"),

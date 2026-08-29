@@ -10,13 +10,15 @@ pub enum ShuffleLevel {
 }
 
 impl ShuffleLevel {
-    /// Short display string for status bar.
+    /// Short display string for the status bar `[SHF:..]` badge.
+    /// Named after what gets shuffled: songs within an album, albums
+    /// within an artist, or artists across the whole library.
     #[must_use]
     pub fn short(self) -> &'static str {
         match self {
-            Self::Album => "A",
-            Self::Artist => "R",
-            Self::All => "*",
+            Self::Album => "SNG",
+            Self::Artist => "ALB",
+            Self::All => "ART",
         }
     }
 }

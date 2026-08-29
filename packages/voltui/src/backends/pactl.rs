@@ -4,8 +4,22 @@ use crate::audio::{AppStream, Sink, Source};
 use tuigreat::AppResult;
 use voltui::extract_sink_name;
 
+/// Build an error message from a failed command's stderr.
+fn command_error(context: &str, output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        format!("{context} failed")
+    } else {
+        format!("{context}: {stderr}")
+    }
+}
+
 fn get_default_sink() -> AppResult<String> {
     let output = Command::new("pactl").args(["get-default-sink"]).output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl get-default-sink", &output).into());
+    }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
@@ -13,6 +27,9 @@ fn get_default_source() -> AppResult<String> {
     let output = Command::new("pactl")
         .args(["get-default-source"])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl get-default-source", &output).into());
+    }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
@@ -50,31 +67,43 @@ pub fn set_default_source(name: &str) -> Result<(), String> {
 
 pub fn adjust_sink_volume(name: &str, delta: i8) -> AppResult<()> {
     let vol = if delta > 0 { "+5%" } else { "-5%" };
-    Command::new("pactl")
+    let output = Command::new("pactl")
         .args(["set-sink-volume", name, vol])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl set-sink-volume", &output).into());
+    }
     Ok(())
 }
 
 pub fn adjust_source_volume(name: &str, delta: i8) -> AppResult<()> {
     let vol = if delta > 0 { "+5%" } else { "-5%" };
-    Command::new("pactl")
+    let output = Command::new("pactl")
         .args(["set-source-volume", name, vol])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl set-source-volume", &output).into());
+    }
     Ok(())
 }
 
 pub fn toggle_sink_mute(name: &str) -> AppResult<()> {
-    Command::new("pactl")
+    let output = Command::new("pactl")
         .args(["set-sink-mute", name, "toggle"])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl set-sink-mute", &output).into());
+    }
     Ok(())
 }
 
 pub fn toggle_source_mute(name: &str) -> AppResult<()> {
-    Command::new("pactl")
+    let output = Command::new("pactl")
         .args(["set-source-mute", name, "toggle"])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl set-source-mute", &output).into());
+    }
     Ok(())
 }
 
@@ -109,6 +138,9 @@ pub fn get_combined_modules() -> AppResult<Vec<(u32, String)>> {
     let output = Command::new("pactl")
         .args(["list", "modules", "short"])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl list modules", &output).into());
+    }
 
     let text = String::from_utf8_lossy(&output.stdout);
     let modules: Vec<(u32, String)> = text
@@ -149,9 +181,11 @@ pub fn get_sinks() -> AppResult<Vec<Sink>> {
     let output = Command::new("pactl")
         .args(["--format=json", "list", "sinks"])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl list sinks", &output).into());
+    }
 
-    let json: serde_json::Value =
-        serde_json::from_slice(&output.stdout).unwrap_or(serde_json::json!([]));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
 
     let sinks = json
         .as_array()
@@ -194,9 +228,11 @@ pub fn get_sources() -> AppResult<Vec<Source>> {
     let output = Command::new("pactl")
         .args(["--format=json", "list", "sources"])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl list sources", &output).into());
+    }
 
-    let json: serde_json::Value =
-        serde_json::from_slice(&output.stdout).unwrap_or(serde_json::json!([]));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
 
     let sources = json
         .as_array()
@@ -244,9 +280,11 @@ pub fn get_app_streams() -> AppResult<Vec<AppStream>> {
     let output = Command::new("pactl")
         .args(["--format=json", "list", "sink-inputs"])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl list sink-inputs", &output).into());
+    }
 
-    let json: serde_json::Value =
-        serde_json::from_slice(&output.stdout).unwrap_or(serde_json::json!([]));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
 
     let streams = json
         .as_array()
@@ -291,15 +329,21 @@ pub fn get_app_streams() -> AppResult<Vec<AppStream>> {
 
 pub fn adjust_app_volume(index: u32, delta: i8) -> AppResult<()> {
     let vol = if delta > 0 { "+5%" } else { "-5%" };
-    Command::new("pactl")
+    let output = Command::new("pactl")
         .args(["set-sink-input-volume", &index.to_string(), vol])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl set-sink-input-volume", &output).into());
+    }
     Ok(())
 }
 
 pub fn toggle_app_mute(index: u32) -> AppResult<()> {
-    Command::new("pactl")
+    let output = Command::new("pactl")
         .args(["set-sink-input-mute", &index.to_string(), "toggle"])
         .output()?;
+    if !output.status.success() {
+        return Err(command_error("pactl set-sink-input-mute", &output).into());
+    }
     Ok(())
 }

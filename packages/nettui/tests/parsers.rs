@@ -18,6 +18,11 @@ fn test_split_escaped_with_escape() {
 }
 
 #[test]
+fn test_split_escaped_escaped_backslash() {
+    assert_eq!(split_escaped(r"a\\:b", ':'), vec![r"a\", "b"]);
+}
+
+#[test]
 fn test_split_escaped_empty_fields() {
     assert_eq!(split_escaped("a::c", ':'), vec!["a", "", "c"]);
     assert_eq!(split_escaped(":b:", ':'), vec!["", "b", ""]);
@@ -52,6 +57,11 @@ fn test_nmcli_basic() {
 }
 
 #[test]
+fn test_nmcli_empty_output() {
+    assert!(parse_nmcli_output("").is_empty());
+}
+
+#[test]
 fn test_nmcli_empty_ssid_skipped() {
     let output = ":50:WPA:no\nValid:60:WPA:no";
     let networks = parse_nmcli_output(output);
@@ -60,11 +70,19 @@ fn test_nmcli_empty_ssid_skipped() {
 }
 
 #[test]
-fn test_nmcli_escaped_colon() {
+fn test_nmcli_escaped_colon_ssid() {
     let output = r"My\:Network:75:WPA:no";
     let networks = parse_nmcli_output(output);
     assert_eq!(networks.len(), 1);
     assert_eq!(networks[0].ssid, "My:Network");
+}
+
+#[test]
+fn test_nmcli_escaped_backslash_ssid() {
+    let output = r"Back\\slash:60:WPA:no";
+    let networks = parse_nmcli_output(output);
+    assert_eq!(networks.len(), 1);
+    assert_eq!(networks[0].ssid, r"Back\slash");
 }
 
 #[test]
@@ -87,12 +105,22 @@ fn test_wpa_basic() {
 
     assert_eq!(networks.len(), 1);
     assert_eq!(networks[0].ssid, "MyNetwork");
+    assert_eq!(networks[0].signal, 78);
     assert!(networks[0].secured);
     assert!(!networks[0].connected);
 }
 
 #[test]
-fn test_wpa_open_network() {
+fn test_wpa_tab_joined_ssid() {
+    let output = "header\naa:bb:cc:dd:ee:ff\t2437\t-45\t[WPA2]\tMy\tNetwork";
+    let networks = parse_wpa_scan_results(output, None);
+
+    assert_eq!(networks.len(), 1);
+    assert_eq!(networks[0].ssid, "My\tNetwork");
+}
+
+#[test]
+fn test_wpa_flags_without_wpa_are_open() {
     let output = "header\naa:bb:cc:dd:ee:ff\t2437\t-50\t[ESS]\tOpenNetwork";
     let networks = parse_wpa_scan_results(output, None);
 
@@ -110,65 +138,116 @@ fn test_wpa_connected() {
 }
 
 #[test]
-fn test_wpa_signal_conversion() {
-    // -45 dBm should give good signal, -100 dBm should give 0
-    let output = "header\naa:bb\t2437\t-45\t[WPA]\tGood\nbb:cc\t2437\t-100\t[WPA]\tWeak";
-    let networks = parse_wpa_scan_results(output, None);
-
-    assert_eq!(networks.len(), 2);
-    assert!(networks[0].signal > 50); // Good signal
-    assert_eq!(networks[1].signal, 0); // Weak signal
+fn test_wpa_empty_output() {
+    assert!(parse_wpa_scan_results("", None).is_empty());
+    assert!(
+        parse_wpa_scan_results("bssid / frequency / signal level / flags / ssid", None).is_empty()
+    );
 }
 
 // ============================================================================
 // parse_iwctl_networks tests
 // ============================================================================
 
+const IWCTL_SEP: &str =
+    "--------------------------------------------------------------------------------";
+
+/// Build realistic iwctl `get-networks` output: title line, then TWO
+/// full-width dashed separators with the column-header line between them.
+fn iwctl_output(rows: &[&str]) -> String {
+    let mut out = String::new();
+    out.push_str("                               Available networks\n");
+    out.push_str(IWCTL_SEP);
+    out.push('\n');
+    out.push_str("      Network name                   Security            Signal\n");
+    out.push_str(IWCTL_SEP);
+    out.push('\n');
+    for row in rows {
+        out.push_str(row);
+        out.push('\n');
+    }
+    out
+}
+
 #[test]
-fn test_iwctl_basic() {
-    let output = "                                    Network name                    Security   Signal\n\
-                  ---------------------------------------------------------------------------------\n\
-                  MyNetwork                                                           psk        ****";
-    let networks = parse_iwctl_networks(output, None);
+fn test_iwctl_realistic_output_with_ansi_connected_row() {
+    let raw = iwctl_output(&[
+        "  \x1b[0m>   \x1b[1;90mHomeNet\x1b[0m                    psk                 ****",
+        "      Cafe Open                      open                **",
+        "      SSID with spaces               psk                 ***",
+    ]);
+    let networks = parse_iwctl_networks(&strip_ansi(&raw), None);
+
+    assert_eq!(networks.len(), 3);
+
+    assert_eq!(networks[0].ssid, "HomeNet");
+    assert!(networks[0].connected);
+    assert!(networks[0].secured);
+    assert_eq!(networks[0].signal, 100);
+
+    assert_eq!(networks[1].ssid, "Cafe Open");
+    assert!(!networks[1].connected);
+    assert!(!networks[1].secured);
+    assert_eq!(networks[1].signal, 50);
+
+    assert_eq!(networks[2].ssid, "SSID with spaces");
+    assert!(networks[2].secured);
+    assert_eq!(networks[2].signal, 75);
+}
+
+#[test]
+fn test_iwctl_ssid_containing_word_open_stays_secured() {
+    let output = iwctl_output(&["      open kitchen                   psk                 **"]);
+    let networks = parse_iwctl_networks(&output, None);
 
     assert_eq!(networks.len(), 1);
-    assert_eq!(networks[0].ssid, "MyNetwork");
+    assert_eq!(networks[0].ssid, "open kitchen");
     assert!(networks[0].secured);
-    assert_eq!(networks[0].signal, 100); // 4 asterisks = 100%
+}
+
+#[test]
+fn test_iwctl_unicode_ssid() {
+    let output = iwctl_output(&["      Café Ünïcode                   psk                 ***"]);
+    let networks = parse_iwctl_networks(&output, None);
+
+    assert_eq!(networks.len(), 1);
+    assert_eq!(networks[0].ssid, "Café Ünïcode");
+    assert_eq!(networks[0].signal, 75);
 }
 
 #[test]
 fn test_iwctl_signal_levels() {
-    // Test different signal strengths
-    let output = "Network name                    Security   Signal\n\
-                  -------------------------------------------------\n\
-                  Strong                          psk        ****\n\
-                  Medium                          psk        **\n\
-                  Weak                            psk        *";
-    let networks = parse_iwctl_networks(output, None);
+    let output = iwctl_output(&[
+        "      Strong                         psk                 ****",
+        "      Medium                         psk                 **",
+        "      Weak                           psk                 *",
+    ]);
+    let networks = parse_iwctl_networks(&output, None);
 
     assert_eq!(networks.len(), 3);
-    assert_eq!(networks[0].signal, 100); // 4 stars
-    assert_eq!(networks[1].signal, 50); // 2 stars
-    assert_eq!(networks[2].signal, 25); // 1 star
+    assert_eq!(networks[0].signal, 100);
+    assert_eq!(networks[1].signal, 50);
+    assert_eq!(networks[2].signal, 25);
 }
 
 #[test]
-fn test_iwctl_open_network() {
-    let output = "Network name  Security  Signal\n---\nOpenNet  open  ***";
-    let networks = parse_iwctl_networks(output, None);
-
-    assert_eq!(networks.len(), 1);
-    assert!(!networks[0].secured);
-}
-
-#[test]
-fn test_iwctl_connected() {
-    let output = "Network name  Security  Signal\n---\n> MyNetwork  psk  ****";
-    let networks = parse_iwctl_networks(output, None);
+fn test_iwctl_connected_by_name() {
+    let output = iwctl_output(&["      HomeNet                        psk                 ****"]);
+    let networks = parse_iwctl_networks(&output, Some("HomeNet"));
 
     assert_eq!(networks.len(), 1);
     assert!(networks[0].connected);
+}
+
+#[test]
+fn test_iwctl_empty_output() {
+    assert!(parse_iwctl_networks("", None).is_empty());
+}
+
+#[test]
+fn test_iwctl_headers_only() {
+    let output = iwctl_output(&[]);
+    assert!(parse_iwctl_networks(&output, None).is_empty());
 }
 
 // ============================================================================
@@ -176,11 +255,17 @@ fn test_iwctl_connected() {
 // ============================================================================
 
 #[test]
-fn test_dbm_conversion() {
-    assert_eq!(dbm_to_percent(-100), 0);
+fn test_dbm_conversion_exact() {
+    assert_eq!(dbm_to_percent(-45), 78);
+    assert_eq!(dbm_to_percent(-65), 50);
     assert_eq!(dbm_to_percent(-30), 100);
-    assert!(dbm_to_percent(-50) > 50);
-    assert!(dbm_to_percent(-80) < 50);
+    assert_eq!(dbm_to_percent(-100), 0);
+}
+
+#[test]
+fn test_dbm_conversion_clamps() {
+    assert_eq!(dbm_to_percent(0), 100);
+    assert_eq!(dbm_to_percent(-200), 0);
 }
 
 // ============================================================================

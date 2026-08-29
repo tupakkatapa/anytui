@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph},
 };
 use tuigreat::{
-    Action, App, AppResult, Theme, status_line,
+    Action, App, AppResult, Theme, Worker, status_line,
     widgets::{HelpPopup, SearchDirection, SearchPopup, SelectableList, Tabs},
     yank,
 };
@@ -70,6 +70,26 @@ struct PwTui {
     jump_mode: Option<bool>, // Some(true) = forward, Some(false) = backward
     // Audio backend
     backend: AudioBackend,
+    // Background worker for the slow PipeWire restart
+    restart_worker: Worker<Result<String, String>>,
+}
+
+/// Run a systemctl command, returning stderr as the error on non-zero exit.
+fn run_systemctl(args: &[&str]) -> Result<(), String> {
+    let output = Command::new("systemctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!(
+            "systemctl {} failed: {}",
+            args.join(" "),
+            stderr.trim()
+        ))
+    }
 }
 
 impl PwTui {
@@ -93,9 +113,15 @@ impl PwTui {
         Ok(Self {
             theme: Theme::default(),
             tabs: Tabs::new(tab_names).with_app_title(&app_title),
-            sinks: SelectableList::new(sinks, format_sink),
-            sources: SelectableList::new(sources, format_source),
-            apps: SelectableList::new(app_streams, format_app_stream),
+            sinks: SelectableList::new(sinks, format_sink)
+                .with_empty_text("No sinks found")
+                .with_key_fn(|s| s.name.clone()),
+            sources: SelectableList::new(sources, format_source)
+                .with_empty_text("No sources found")
+                .with_key_fn(|s| s.name.clone()),
+            apps: SelectableList::new(app_streams, format_app_stream)
+                .with_empty_text("No application streams")
+                .with_key_fn(|s| s.index.to_string()),
             show_help: false,
             status: String::new(),
             refresh_tick: 0,
@@ -106,6 +132,7 @@ impl PwTui {
             search_mode: false,
             jump_mode: None,
             backend,
+            restart_worker: Worker::new(),
         })
     }
 
@@ -126,6 +153,13 @@ impl PwTui {
         Ok(())
     }
 
+    /// Refresh, keeping the previous lists and surfacing the error on failure.
+    fn refresh_with_status(&mut self) {
+        if let Err(e) = self.refresh() {
+            self.status = format!(" Error: {e}");
+        }
+    }
+
     fn current_tab(&self) -> usize {
         self.tabs.selected()
     }
@@ -135,27 +169,47 @@ impl PwTui {
             0 => {
                 if let Some(sink) = self.sinks.selected() {
                     backends::adjust_sink_volume(self.backend, &sink.name, delta)?;
-                    let new_vol = (i16::from(sink.volume) + i16::from(delta) * 5).clamp(0, 100);
-                    self.status = format!(" Volume: {new_vol}%");
                 }
             }
             1 => {
                 if let Some(source) = self.sources.selected() {
                     backends::adjust_source_volume(self.backend, &source.name, delta)?;
-                    let new_vol = (i16::from(source.volume) + i16::from(delta) * 5).clamp(0, 100);
-                    self.status = format!(" Volume: {new_vol}%");
                 }
             }
             2 => {
                 if let Some(app) = self.apps.selected() {
                     backends::adjust_app_volume(self.backend, app.index, delta)?;
-                    let new_vol = (i16::from(app.volume) + i16::from(delta) * 5).clamp(0, 100);
-                    self.status = format!(" Volume: {new_vol}%");
                 }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Volume of the currently selected item, as reported by the backend.
+    fn selected_volume(&self) -> Option<u8> {
+        match self.current_tab() {
+            0 => self.sinks.selected().map(|s| s.volume),
+            1 => self.sources.selected().map(|s| s.volume),
+            2 => self.apps.selected().map(|s| s.volume),
+            _ => None,
+        }
+    }
+
+    /// Adjust volume, then report the *actual* post-refresh value.
+    fn change_volume(&mut self, delta: i8) {
+        if let Err(e) = self.set_volume(delta) {
+            self.status = format!(" Error: {e}");
+            return;
+        }
+        match self.refresh() {
+            Ok(()) => {
+                if let Some(vol) = self.selected_volume() {
+                    self.status = format!(" Volume: {vol}%");
+                }
+            }
+            Err(e) => self.status = format!(" Error: {e}"),
+        }
     }
 
     fn toggle_mute(&mut self) -> AppResult<()> {
@@ -184,42 +238,38 @@ impl PwTui {
     }
 
     fn restart_pipewire(&mut self) {
+        if self.restart_worker.busy() {
+            self.status = " PipeWire restart already in progress".to_string();
+            return;
+        }
         self.status = " Restarting PipeWire...".to_string();
-
-        // Stop all services
-        let _ = Command::new("systemctl")
-            .args([
+        self.restart_worker.spawn(|| {
+            // Stop all services
+            run_systemctl(&[
                 "--user",
                 "stop",
                 "pipewire",
                 "pipewire-pulse",
                 "wireplumber",
-            ])
-            .output();
+            ])?;
 
-        // Small delay
-        std::thread::sleep(std::time::Duration::from_millis(500));
+            // Small delay
+            std::thread::sleep(std::time::Duration::from_millis(500));
 
-        // Start services in order
-        let _ = Command::new("systemctl")
-            .args([
+            // Start services in order
+            run_systemctl(&[
                 "--user",
                 "start",
                 "pipewire",
                 "wireplumber",
                 "pipewire-pulse",
-            ])
-            .output();
+            ])?;
 
-        // Wait for services to stabilize
-        std::thread::sleep(std::time::Duration::from_millis(1000));
+            // Wait for services to stabilize
+            std::thread::sleep(std::time::Duration::from_secs(1));
 
-        // Refresh the device lists
-        if self.refresh().is_ok() {
-            self.status = " PipeWire restarted".to_string();
-        } else {
-            self.status = " PipeWire restarted (refresh failed)".to_string();
-        }
+            Ok(" PipeWire restarted".to_string())
+        });
     }
 
     fn combine_tab(&self) -> usize {
@@ -303,7 +353,7 @@ impl PwTui {
             Ok(()) => {
                 self.status = format!(" Created: Combined {next_num}");
                 self.selected_for_combine.clear();
-                let _ = self.refresh();
+                self.refresh_with_status();
             }
             Err(e) => self.status = format!(" Error: {e}"),
         }
@@ -317,7 +367,7 @@ impl PwTui {
             match backends::pactl::remove_combined_sink(*module_id) {
                 Ok(()) => {
                     self.status = format!(" Removed: {display_name}");
-                    let _ = self.refresh();
+                    self.refresh_with_status();
                 }
                 Err(e) => self.status = format!(" Error: {e}"),
             }
@@ -588,7 +638,7 @@ impl PwTui {
                     self.search_pop();
                 }
             }
-            Action::Quit => self.clear_search(),
+            Action::Quit | Action::Cancel => self.clear_search(),
             Action::Select => {
                 self.search_mode = false;
                 if let Some((cur, total)) = self.focused_match_info() {
@@ -692,16 +742,18 @@ impl PwTui {
         }
     }
 
+    /// Combine-tab Tab semantics: flip focus between the two panels.
+    fn toggle_combine_focus(&mut self) {
+        self.combine_right_focus = !self.combine_right_focus;
+        self.status = if self.combine_right_focus {
+            " Focus: Combined Sinks".to_string()
+        } else {
+            " Focus: Select Sinks".to_string()
+        };
+    }
+
     fn handle_combine_action(&mut self, action: Action) {
         match action {
-            Action::Char('\t') => {
-                self.combine_right_focus = !self.combine_right_focus;
-                self.status = if self.combine_right_focus {
-                    " Focus: Combined Sinks".to_string()
-                } else {
-                    " Focus: Select Sinks".to_string()
-                };
-            }
             Action::Char('c') => self.create_combined(),
             Action::Delete => {
                 if self.combine_right_focus && !self.combined_modules.is_empty() {
@@ -730,6 +782,16 @@ impl App for PwTui {
     }
 
     fn tick(&mut self) -> AppResult<()> {
+        // Drain finished background restarts first so results are never missed
+        for result in self.restart_worker.poll() {
+            match result {
+                Ok(msg) => {
+                    self.status = msg;
+                    self.refresh_with_status();
+                }
+                Err(e) => self.status = format!(" Error: {e}"),
+            }
+        }
         // Skip blocking refresh during popups/input to keep UI responsive
         if self.show_help || self.search_mode || self.jump_mode.is_some() {
             return Ok(());
@@ -738,7 +800,8 @@ impl App for PwTui {
         // Refresh every ~1 second (10 ticks at 100ms each)
         if self.refresh_tick >= 10 {
             self.refresh_tick = 0;
-            self.refresh()?;
+            // Keep previous lists and report; never kill the app mid-restart
+            self.refresh_with_status();
         }
         Ok(())
     }
@@ -783,27 +846,28 @@ impl App for PwTui {
         match action {
             Action::Quit => return Ok(false),
             Action::Help => self.show_help = true,
-            Action::Refresh => self.refresh()?,
+            Action::Refresh => self.refresh_with_status(),
+            Action::NextTab => {
+                if self.current_tab() == self.combine_tab() {
+                    self.toggle_combine_focus();
+                } else {
+                    self.tabs.next();
+                }
+            }
             Action::Select => match self.current_tab() {
                 0 | 1 => {
                     self.set_default();
-                    self.refresh()?;
+                    self.refresh_with_status();
                 }
                 3 => self.toggle_combine_selection(),
                 _ => {}
             },
-            Action::VolumeUp => {
-                self.set_volume(1)?;
-                self.refresh()?;
-            }
-            Action::VolumeDown => {
-                self.set_volume(-1)?;
-                self.refresh()?;
-            }
-            Action::Mute => {
-                self.toggle_mute()?;
-                self.refresh()?;
-            }
+            Action::VolumeUp => self.change_volume(1),
+            Action::VolumeDown => self.change_volume(-1),
+            Action::Mute => match self.toggle_mute() {
+                Ok(()) => self.refresh_with_status(),
+                Err(e) => self.status = format!(" Error: {e}"),
+            },
             Action::Search => self.start_search(SearchDirection::Forward),
             Action::SearchNext => self.next_match(),
             Action::SearchPrev => self.prev_match(),
@@ -851,29 +915,40 @@ impl App for PwTui {
             .borders(Borders::ALL)
             .border_type(Theme::BORDER_TYPE)
             .border_style(self.theme.border());
-        let status = Paragraph::new(status_line(&self.status, &self.theme)).block(status_block);
+        // Busy indicator as its own styled span so the status text keeps its
+        // level-derived styling (an error stays red while restarting)
+        let mut line = status_line(&self.status, &self.theme);
+        if self.restart_worker.busy() {
+            line.spans.insert(
+                0,
+                ratatui::text::Span::styled(" [RESTARTING]", self.theme.highlight()),
+            );
+        }
+        let status = Paragraph::new(line).block(status_block);
         frame.render_widget(status, chunks[2]);
 
         if self.show_help {
-            let bindings = if self.current_tab() == 3 {
+            let mut bindings = if self.current_tab() == 3 {
                 vec![
                     ("j/k", "Navigate"),
                     ("h/l", "Switch panel/tab"),
+                    ("Tab", "Switch panel"),
                     ("g/G", "Top/Bottom"),
                     ("C-u/C-d", "Half page"),
                     ("/", "Search"),
                     ("n/N", "Next/Prev match"),
+                    ("f/F", "Jump to char"),
                     ("y", "Yank (copy)"),
                     ("Enter", "Toggle selection"),
                     ("c", "Create combined"),
                     ("d", "Delete combined"),
-                    ("R", "Restart PipeWire"),
-                    ("q", "Quit"),
+                    ("r", "Refresh"),
                 ]
             } else {
                 vec![
                     ("j/k", "Navigate"),
                     ("h/l", "Switch tab"),
+                    ("Tab", "Next tab"),
                     ("g/G", "Top/Bottom"),
                     ("C-u/C-d", "Half page"),
                     ("/", "Search"),
@@ -882,10 +957,14 @@ impl App for PwTui {
                     ("f/F", "Jump to char"),
                     ("+/-", "Volume"),
                     ("m", "Mute"),
-                    ("R", "Restart PipeWire"),
-                    ("q", "Quit"),
+                    ("Enter", "Set default sink/source"),
+                    ("r", "Refresh"),
                 ]
             };
+            if self.backend == AudioBackend::PulseAudio {
+                bindings.push(("R", "Restart PipeWire"));
+            }
+            bindings.push(("q", "Quit"));
             HelpPopup::render(frame, &bindings, &self.theme);
         }
 

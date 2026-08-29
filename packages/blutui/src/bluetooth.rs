@@ -1,6 +1,6 @@
 use std::io::Write;
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tuigreat::AppResult;
 
@@ -10,6 +10,53 @@ pub struct Device {
     pub name: String,
     pub connected: bool,
     pub icon: String,
+}
+
+/// Lock a child-process slot, recovering from a poisoned mutex so a
+/// panicked thread can never leak the child.
+fn lock_child(slot: &Mutex<Option<Child>>) -> MutexGuard<'_, Option<Child>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Kill and reap the child held in `slot`, if any.
+fn kill_child(slot: &Mutex<Option<Child>>) {
+    if let Some(mut child) = lock_child(slot).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Run `bluetoothctl` with `args`, verifying both the exit status and the
+/// output text (bluetoothctl exits 0 on many failures, so the text matters).
+fn run_checked(args: &[&str]) -> Result<(), String> {
+    let output = Command::new("bluetoothctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("bluetoothctl: {e}"))?;
+    check_output(&output, args)
+}
+
+fn check_output(output: &Output, args: &[&str]) -> Result<(), String> {
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if let Some(line) = combined
+        .lines()
+        .map(str::trim)
+        .find(|l| l.contains("Failed") || l.contains("not available"))
+    {
+        return Err(line.to_string());
+    }
+    if !output.status.success() {
+        let msg = combined.trim();
+        if msg.is_empty() {
+            return Err(format!("bluetoothctl {} failed", args.join(" ")));
+        }
+        return Err(msg.to_string());
+    }
+    Ok(())
 }
 
 pub fn get_controller_info() -> AppResult<(bool, String)> {
@@ -31,12 +78,9 @@ pub fn get_controller_info() -> AppResult<(bool, String)> {
     Ok((powered, name))
 }
 
-pub fn set_power(on: bool) -> AppResult<()> {
+pub fn set_power(on: bool) -> Result<(), String> {
     let state = if on { "on" } else { "off" };
-    Command::new("bluetoothctl")
-        .args(["power", state])
-        .output()?;
-    Ok(())
+    run_checked(&["power", state])
 }
 
 pub fn get_paired_devices() -> AppResult<Vec<Device>> {
@@ -232,6 +276,9 @@ static SCAN_PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn scan(start: bool) {
     if start {
+        // Replace any previous scanner instead of orphaning it
+        kill_child(&SCAN_PROCESS);
+
         // Spawn interactive bluetoothctl that registers agent and keeps scanning
         // This process stays alive to maintain the D-Bus connection
         let child = Command::new("bluetoothctl")
@@ -246,36 +293,26 @@ pub fn scan(start: bool) {
                 let _ = writeln!(stdin, "default-agent");
                 let _ = writeln!(stdin, "scan on");
             }
-            if let Ok(mut guard) = SCAN_PROCESS.lock() {
-                *guard = Some(child);
-            }
+            *lock_child(&SCAN_PROCESS) = Some(child);
         }
     } else {
         // Stop scanning and kill background process
         let _ = Command::new("bluetoothctl").args(["scan", "off"]).output();
-
-        if let Ok(mut guard) = SCAN_PROCESS.lock()
-            && let Some(mut child) = guard.take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        kill_child(&SCAN_PROCESS);
     }
 }
 
 // Restart discovery to keep it active (bluez stops after timeout)
 pub fn restart_discovery() {
-    let needs_restart = if let Ok(mut guard) = SCAN_PROCESS.lock() {
-        if let Some(ref mut child) = *guard
-            && let Some(ref mut stdin) = child.stdin
+    let needs_restart = {
+        let mut guard = lock_child(&SCAN_PROCESS);
+        if let Some(child) = guard.as_mut()
+            && let Some(stdin) = child.stdin.as_mut()
         {
-            let _ = writeln!(stdin, "scan on");
-            false
+            writeln!(stdin, "scan on").is_err()
         } else {
             true
         }
-    } else {
-        true
     };
 
     if needs_restart {
@@ -284,131 +321,197 @@ pub fn restart_discovery() {
     }
 }
 
-pub fn connect_device(address: &str) -> AppResult<()> {
-    Command::new("bluetoothctl")
-        .args(["connect", address])
-        .output()?;
-    Ok(())
+pub fn connect_device(address: &str) -> Result<(), String> {
+    run_checked(&["connect", address])
 }
 
-pub fn disconnect_device(address: &str) -> AppResult<()> {
-    Command::new("bluetoothctl")
-        .args(["disconnect", address])
-        .output()?;
-    Ok(())
+pub fn disconnect_device(address: &str) -> Result<(), String> {
+    run_checked(&["disconnect", address])
+}
+
+pub fn remove_device(address: &str) -> Result<(), String> {
+    run_checked(&["remove", address])
+}
+
+/// Kill and reap every background child (scan + pairing agent). Safe to
+/// call multiple times; used on quit and after the UI loop returns.
+pub fn cleanup() {
+    if lock_child(&SCAN_PROCESS).is_some() {
+        let _ = Command::new("bluetoothctl").args(["scan", "off"]).output();
+    }
+    kill_child(&SCAN_PROCESS);
+    cancel_pairing();
 }
 
 static PAIR_PROCESS: Mutex<Option<Child>> = Mutex::new(None);
+/// Accumulated pairing-agent stdout across ticks; a passkey line split
+/// over two reads is reassembled here instead of being lost.
+static PAIR_BUFFER: Mutex<String> = Mutex::new(String::new());
 
-/// Start pairing process - returns immediately
-/// Check `get_pending_passkey()` to see if confirmation is needed
+/// What the pairing agent reported since the last poll.
+#[derive(Debug)]
+pub enum PairEvent {
+    /// The agent asks to confirm this passkey.
+    PasskeyRequest(String),
+    /// Pairing completed successfully.
+    Success,
+    /// Pairing failed; message is the reported reason.
+    Failed(String),
+    /// Nothing new yet.
+    None,
+}
+
+/// Start pairing process - returns immediately.
+/// Poll `poll_pairing()` each tick to drive the state machine.
 pub fn start_pairing(address: &str) -> AppResult<()> {
-    // Kill any existing pairing process
-    if let Ok(mut guard) = PAIR_PROCESS.lock()
-        && let Some(mut child) = guard.take()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    // Kill any existing pairing process and stale output
+    cancel_pairing();
 
     // Start interactive bluetoothctl for pairing with agent
-    let child = Command::new("bluetoothctl")
+    let mut child = Command::new("bluetoothctl")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    if let Ok(mut guard) = PAIR_PROCESS.lock() {
-        *guard = Some(child);
-    }
-
     // Send commands to set up agent and pair
-    if let Ok(mut guard) = PAIR_PROCESS.lock()
-        && let Some(ref mut child) = *guard
-        && let Some(ref mut stdin) = child.stdin
-    {
+    if let Some(ref mut stdin) = child.stdin {
         let _ = writeln!(stdin, "agent on");
         let _ = writeln!(stdin, "default-agent");
         let _ = writeln!(stdin, "pair {address}");
     }
 
+    *lock_child(&PAIR_PROCESS) = Some(child);
     Ok(())
 }
 
-/// Check if there's a pending passkey to confirm
-/// Returns the passkey if found
-pub fn get_pending_passkey() -> Option<String> {
+/// Kill and reap the pairing agent and drop any buffered output.
+pub fn cancel_pairing() {
+    kill_child(&PAIR_PROCESS);
+    PAIR_BUFFER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+/// Drive the pairing state machine: drain agent stdout into the persistent
+/// buffer, then report the first significant event found in it.
+pub fn poll_pairing() -> PairEvent {
+    read_pair_stdout();
+
+    match scan_pair_buffer() {
+        PairEvent::Success => {
+            cancel_pairing();
+            PairEvent::Success
+        }
+        PairEvent::Failed(msg) => {
+            cancel_pairing();
+            PairEvent::Failed(msg)
+        }
+        PairEvent::PasskeyRequest(pin) => {
+            // Consume the buffer so the prompt is not re-raised next tick
+            PAIR_BUFFER
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+            PairEvent::PasskeyRequest(pin)
+        }
+        PairEvent::None => {
+            if pair_child_exited() {
+                cancel_pairing();
+                PairEvent::Failed("bluetoothctl exited unexpectedly".to_string())
+            } else {
+                PairEvent::None
+            }
+        }
+    }
+}
+
+/// Confirm or reject the pending passkey. On accept the agent stays alive
+/// until `poll_pairing()` sees success/failure (or the caller times out).
+pub fn confirm_passkey(accept: bool) {
+    {
+        let mut guard = lock_child(&PAIR_PROCESS);
+        if let Some(child) = guard.as_mut()
+            && let Some(stdin) = child.stdin.as_mut()
+        {
+            let reply = if accept { "yes" } else { "no" };
+            let _ = writeln!(stdin, "{reply}");
+        }
+    }
+
+    if !accept {
+        cancel_pairing();
+    }
+}
+
+/// Non-blocking drain of the pairing agent's stdout into `PAIR_BUFFER`.
+fn read_pair_stdout() {
     use std::io::Read;
 
-    if let Ok(mut guard) = PAIR_PROCESS.lock()
-        && let Some(ref mut child) = *guard
-        && let Some(ref mut stdout) = child.stdout
-    {
-        let mut buffer = [0u8; 4096];
-        // Set non-blocking read
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = stdout.as_raw_fd();
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags != -1 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-            }
-        }
+    let mut guard = lock_child(&PAIR_PROCESS);
+    let Some(child) = guard.as_mut() else { return };
+    let Some(stdout) = child.stdout.as_mut() else {
+        return;
+    };
 
-        if let Ok(n) = stdout.read(&mut buffer)
-            && n > 0
-        {
-            let output = String::from_utf8_lossy(&buffer[..n]);
-            // Look for passkey confirmation request
-            for line in output.lines() {
-                if line.contains("Confirm passkey")
-                    || line.contains("confirm passkey")
-                    || line.contains("Passkey:")
-                {
-                    // Extract 6-digit passkey
-                    if let Some(pin) = line
-                        .split_whitespace()
-                        .find(|s| s.chars().all(|c| c.is_ascii_digit()) && s.len() == 6)
-                    {
-                        return Some(pin.to_string());
-                    }
-                }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stdout.as_raw_fd();
+        // SAFETY: fcntl on a valid fd owned by the live child handle
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags != -1 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
     }
-    None
+
+    let mut chunk = [0u8; 4096];
+    let mut buffer = PAIR_BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
+    while let Ok(n) = stdout.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        buffer.push_str(&tuigreat::strip_ansi(&String::from_utf8_lossy(&chunk[..n])));
+    }
 }
 
-/// Confirm or reject the pending passkey
-pub fn confirm_passkey(accept: bool) {
-    if let Ok(mut guard) = PAIR_PROCESS.lock()
-        && let Some(ref mut child) = *guard
-        && let Some(ref mut stdin) = child.stdin
+/// Scan the accumulated agent output for terminal events or a passkey prompt.
+fn scan_pair_buffer() -> PairEvent {
+    let buffer = PAIR_BUFFER.lock().unwrap_or_else(PoisonError::into_inner);
+
+    if buffer.contains("Pairing successful") {
+        return PairEvent::Success;
+    }
+
+    if let Some(line) = buffer
+        .lines()
+        .map(str::trim)
+        .find(|l| l.contains("Failed to pair") || l.contains("not available"))
     {
-        if accept {
-            let _ = writeln!(stdin, "yes");
-        } else {
-            let _ = writeln!(stdin, "no");
+        return PairEvent::Failed(line.to_string());
+    }
+
+    for line in buffer.lines() {
+        if (line.contains("Confirm passkey")
+            || line.contains("confirm passkey")
+            || line.contains("Passkey:"))
+            && let Some(pin) = line
+                .split_whitespace()
+                .find(|s| s.len() == 6 && s.chars().all(|c| c.is_ascii_digit()))
+        {
+            return PairEvent::PasskeyRequest(pin.to_string());
         }
     }
 
-    // Give it a moment then clean up
-    std::thread::sleep(std::time::Duration::from_millis(500));
-
-    if let Ok(mut guard) = PAIR_PROCESS.lock()
-        && let Some(mut child) = guard.take()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    PairEvent::None
 }
 
-pub fn remove_device(address: &str) -> AppResult<()> {
-    Command::new("bluetoothctl")
-        .args(["remove", address])
-        .output()?;
-    Ok(())
+/// True when a pairing child exists but has already exited.
+fn pair_child_exited() -> bool {
+    lock_child(&PAIR_PROCESS)
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
 }

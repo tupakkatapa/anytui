@@ -4,7 +4,36 @@ use std::sync::OnceLock;
 
 use tuigreat::AppResult;
 
+pub use nettui::WifiNetwork;
+
 static USE_SUDO: OnceLock<bool> = OnceLock::new();
+
+/// Failure modes of privileged command execution.
+#[derive(Debug)]
+pub enum SudoError {
+    /// Sudo needs a password and none was supplied.
+    PasswordRequired,
+    /// The supplied password was rejected.
+    IncorrectPassword,
+    /// The command itself failed (or could not be spawned).
+    Command(String),
+}
+
+impl std::fmt::Display for SudoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PasswordRequired => write!(f, "Sudo password required"),
+            Self::IncorrectPassword => write!(f, "Incorrect password"),
+            Self::Command(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SudoError {}
+
+fn io_err(e: &std::io::Error) -> SudoError {
+    SudoError::Command(e.to_string())
+}
 
 /// Find the sudo binary. NixOS requires the wrapped sudo with setuid bit,
 /// but we try the standard `sudo` from PATH first for portability.
@@ -67,53 +96,82 @@ pub fn has_sudo_cached() -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
-/// Run a command with sudo, using provided password if needed
-pub fn run_with_sudo(program: &str, args: &[&str], password: Option<&str>) -> AppResult<String> {
+/// Run a command with sudo, using provided password if needed.
+pub fn run_with_sudo(
+    program: &str,
+    args: &[&str],
+    password: Option<&str>,
+) -> Result<String, SudoError> {
     if !needs_sudo() {
-        let output = Command::new(program).args(args).output()?;
-        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+        let output = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|e| io_err(&e))?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+        }
+        return Err(SudoError::Command(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
     }
 
-    // Try non-interactive first (cached credentials)
+    // Try non-interactive first (cached credentials). LC_ALL=C pins sudo's
+    // messages to English — the auth-failure detection below matches on them.
     let try_cached = Command::new(find_sudo())
+        .env("LC_ALL", "C")
         .args(["--non-interactive", program])
         .args(args)
-        .output()?;
+        .output()
+        .map_err(|e| io_err(&e))?;
 
     if try_cached.status.success() {
         return Ok(String::from_utf8_lossy(&try_cached.stdout).to_string());
     }
 
-    // Need password
-    let Some(pass) = password else {
-        return Err("Sudo password required".into());
-    };
+    // Distinguish auth failure (sudo -n prints "a password is required")
+    // from the command itself failing under cached credentials.
+    let cached_stderr = String::from_utf8_lossy(&try_cached.stderr)
+        .trim()
+        .to_string();
+    if !cached_stderr.contains("password is required") {
+        return Err(SudoError::Command(cached_stderr));
+    }
 
+    let Some(pass) = password else {
+        return Err(SudoError::PasswordRequired);
+    };
+    run_with_password(program, args, pass)
+}
+
+/// Run a command via `sudo -S`, feeding the password on stdin.
+fn run_with_password(program: &str, args: &[&str], pass: &str) -> Result<String, SudoError> {
+    // LC_ALL=C: the password-rejection detection below matches English text.
     let mut child = Command::new(find_sudo())
+        .env("LC_ALL", "C")
         .args(["-S", program])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|e| io_err(&e))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{pass}")?;
+        writeln!(stdin, "{pass}").map_err(|e| io_err(&e))?;
     }
 
-    let output = child.wait_with_output()?;
+    let output = child.wait_with_output().map_err(|e| io_err(&e))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.contains("incorrect password") || stderr.contains("Sorry") {
-            Err("Incorrect password".into())
+            Err(SudoError::IncorrectPassword)
         } else {
-            Err(stderr.trim().to_string().into())
+            Err(SudoError::Command(stderr.trim().to_string()))
         }
     }
 }
@@ -124,14 +182,6 @@ pub struct Interface {
     pub itype: String,
     pub oper_state: String,
     pub address: Option<String>,
-}
-
-#[derive(Clone)]
-pub struct WifiNetwork {
-    pub ssid: String,
-    pub signal: u8,
-    pub secured: bool,
-    pub connected: bool,
 }
 
 pub fn get_interfaces() -> AppResult<Vec<Interface>> {
@@ -195,18 +245,8 @@ pub fn toggle_interface(
     interface: &str,
     bring_up: bool,
     password: Option<&str>,
-) -> AppResult<String> {
+) -> Result<String, SudoError> {
     let action = if bring_up { "up" } else { "down" };
-
-    match run_with_sudo("networkctl", &[action, interface], password) {
-        Ok(_) => Ok(format!("{interface} {action}")),
-        Err(e) => {
-            let msg = e.to_string();
-            if msg == "Sudo password required" {
-                Err(e)
-            } else {
-                Ok(msg)
-            }
-        }
-    }
+    run_with_sudo("networkctl", &[action, interface], password)
+        .map(|_| format!("{interface} {action}"))
 }

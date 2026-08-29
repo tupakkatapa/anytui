@@ -37,6 +37,9 @@ impl Default for MprisState {
 
 pub struct MprisHandle {
     pub cmd_rx: mpsc::Receiver<MprisCommand>,
+    /// Failures from the MPRIS thread; polled by the app and shown in the
+    /// status bar (the thread must never write to the TUI-owned terminal)
+    pub err_rx: mpsc::Receiver<String>,
     state_tx: watch::Sender<MprisState>,
 }
 
@@ -48,13 +51,22 @@ impl MprisHandle {
 
 pub fn spawn_mpris_server() -> MprisHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
     let (state_tx, mut state_rx) = watch::channel(MprisState::default());
 
     thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        // Never panic and never write to stderr: the TUI owns the terminal.
+        // Failures are reported back to the main thread instead.
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("Failed to create tokio runtime");
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = err_tx.send(e.to_string());
+                return;
+            }
+        };
 
         let local = LocalSet::new();
         local.block_on(&rt, async move {
@@ -70,7 +82,7 @@ pub fn spawn_mpris_server() -> MprisHandle {
             {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("Failed to create MPRIS player: {e}");
+                    let _ = err_tx.send(e.to_string());
                     return;
                 }
             };
@@ -141,5 +153,9 @@ pub fn spawn_mpris_server() -> MprisHandle {
         });
     });
 
-    MprisHandle { cmd_rx, state_tx }
+    MprisHandle {
+        cmd_rx,
+        err_rx,
+        state_tx,
+    }
 }

@@ -101,32 +101,34 @@ pub fn get_sources() -> AppResult<Vec<Source>> {
         .collect())
 }
 
+/// Run an `amixer sset` command and fail truthfully on a non-zero exit.
+fn amixer_sset(name: &str, arg: &str) -> AppResult<()> {
+    let output = Command::new("amixer").args(["sset", name, arg]).output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            return Err(format!("amixer sset {name} {arg} failed").into());
+        }
+        return Err(format!("amixer sset {name} {arg}: {stderr}").into());
+    }
+    Ok(())
+}
+
 pub fn adjust_sink_volume(name: &str, delta: i8) -> AppResult<()> {
     let change = if delta > 0 { "5%+" } else { "5%-" };
-    Command::new("amixer")
-        .args(["sset", name, change])
-        .output()?;
-    Ok(())
+    amixer_sset(name, change)
 }
 
 pub fn adjust_source_volume(name: &str, delta: i8) -> AppResult<()> {
     let change = if delta > 0 { "5%+" } else { "5%-" };
-    Command::new("amixer")
-        .args(["sset", name, change])
-        .output()?;
-    Ok(())
+    amixer_sset(name, change)
 }
 
 pub fn toggle_sink_mute(name: &str) -> AppResult<()> {
-    Command::new("amixer")
-        .args(["sset", name, "toggle"])
-        .output()?;
-    Ok(())
+    amixer_sset(name, "toggle")
 }
 
 pub fn toggle_source_mute(name: &str) -> AppResult<()> {
-    Command::new("amixer")
-        .args(["sset", name, "toggle"])
-        .output()?;
-    Ok(())
+    amixer_sset(name, "toggle")
 }

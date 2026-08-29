@@ -155,7 +155,7 @@ fn test_input_mode_passthrough() {
 fn test_input_mode_control() {
     assert_eq!(
         KeyHandler::parse_input_mode(key(KeyCode::Esc)),
-        Action::Quit
+        Action::Cancel
     );
     assert_eq!(
         KeyHandler::parse_input_mode(key(KeyCode::Backspace)),
@@ -164,6 +164,70 @@ fn test_input_mode_control() {
     assert_eq!(
         KeyHandler::parse_input_mode(key(KeyCode::Enter)),
         Action::Select
+    );
+    assert_eq!(
+        KeyHandler::parse_input_mode(key_ctrl(KeyCode::Char('c'))),
+        Action::Quit
+    );
+}
+
+#[test]
+fn test_input_mode_cursor_keys() {
+    assert_eq!(
+        KeyHandler::parse_input_mode(key(KeyCode::Left)),
+        Action::Left
+    );
+    assert_eq!(
+        KeyHandler::parse_input_mode(key(KeyCode::Right)),
+        Action::Right
+    );
+    assert_eq!(
+        KeyHandler::parse_input_mode(key(KeyCode::Home)),
+        Action::Top
+    );
+    assert_eq!(
+        KeyHandler::parse_input_mode(key(KeyCode::End)),
+        Action::Bottom
+    );
+    assert_eq!(
+        KeyHandler::parse_input_mode(key(KeyCode::Delete)),
+        Action::Delete
+    );
+}
+
+#[test]
+fn test_input_mode_paste() {
+    // Ctrl+V pastes instead of typing a literal 'v'
+    assert_eq!(
+        KeyHandler::parse_input_mode(key_ctrl(KeyCode::Char('v'))),
+        Action::Paste
+    );
+    assert_eq!(
+        KeyHandler::parse_input_mode(KeyEvent::new(
+            KeyCode::Char('V'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )),
+        Action::Paste
+    );
+    // Plain 'v' still types
+    assert_eq!(
+        KeyHandler::parse_input_mode(key(KeyCode::Char('v'))),
+        Action::Char('v')
+    );
+    // Other control chords are swallowed, not inserted
+    assert_eq!(
+        KeyHandler::parse_input_mode(key_ctrl(KeyCode::Char('a'))),
+        Action::None
+    );
+}
+
+#[test]
+fn test_tab_switching() {
+    assert_eq!(KeyHandler::parse(key(KeyCode::Tab)), Action::NextTab);
+    assert_eq!(KeyHandler::parse(key(KeyCode::BackTab)), Action::NextTab);
+    assert_eq!(
+        KeyHandler::parse_input_mode(key(KeyCode::Tab)),
+        Action::NextTab
     );
 }
 

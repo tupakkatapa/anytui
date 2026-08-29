@@ -8,7 +8,7 @@ So here is some minimal TUI managers and tools for graphical desktop environment
 
 - **voltui** - Audio volume control via `pactl` (PipeWire/PulseAudio) or `amixer` (ALSA)
 - **nettui** - Network manager via `iwctl` (iwd), `wpa_cli`, or `nmcli` (NetworkManager)
-- **blutui** - Bluetooth manager (requires `bluetooth` service)
+- **blutui** - Bluetooth manager via `bluetoothctl` (requires BlueZ/`bluetooth` service)
 - **mustui** - Music player with MPRIS support (requires D-Bus)
 - **caltui** - Calendar viewer
 - **kaltui** - Calculator
@@ -22,7 +22,7 @@ Add this repository as a Nix flake input and apply the overlay to make packages 
 ```nix
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.11";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     anytui.url = "github:tupakkatapa/anytui";
     anytui.inputs.nixpkgs.follows = "nixpkgs";
   };
@@ -32,7 +32,7 @@ Add this repository as a Nix flake input and apply the overlay to make packages 
       system = "x86_64-linux";
       modules = [
         ./configuration.nix
-        {
+        ({ pkgs, ... }: {
           nixpkgs.overlays = [ anytui.overlays.default ];
           environment.systemPackages = with pkgs; [
             voltui
@@ -42,7 +42,7 @@ Add this repository as a Nix flake input and apply the overlay to make packages 
             caltui
             kaltui
           ];
-        }
+        })
       ];
     };
   };
@@ -65,12 +65,19 @@ environment.systemPackages = with anytui.packages.x86_64-linux; [
 nix run github:tupakkatapa/anytui#voltui
 nix run github:tupakkatapa/anytui#mustui -- ~/Music
 
-# Common keybindings across all tools
+# Common keybindings across most tools
 # j/k     - Navigate up/down
 # g/G     - Jump to top/bottom
+# Tab     - Switch tab
 # /       - Search
-# q/Esc   - Quit
+# n/N     - Next/previous match
+# f/F     - Jump to item by first character
+# y       - Yank (copy) selected item
+# Ctrl+u/d - Half page up/down
+# q       - Quit
+# Esc     - Back / close popup
 # ?       - Help
+# (kaltui types keys into the expression — Esc clears, Ctrl+C quits; caltui has no search)
 ```
 
 ## Contributing
@@ -79,7 +86,7 @@ nix run github:tupakkatapa/anytui#mustui -- ~/Music
 nix develop           # Enter dev shell (or use direnv)
 cargo build           # Build all packages
 cargo test            # Run tests
-pre-commit run -a     # Run lints (nixpkgs-fmt, rustfmt, clippy)
+pre-commit run -a     # Run formatters (nixpkgs-fmt, deadnix, statix, rustfmt), pedantic clippy, and tests
 ```
 
-Pre-commit hooks are automatically installed via devenv.
+Pre-commit hooks are installed automatically when entering the dev shell (git-hooks.nix).

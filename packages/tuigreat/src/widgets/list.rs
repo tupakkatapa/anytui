@@ -3,7 +3,7 @@ use ratatui::{
     layout::Rect,
     style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 
 use crate::Theme;
@@ -19,6 +19,11 @@ pub struct SelectableList<T> {
     search_direction: SearchDirection,
     // Page size for navigation (set during render)
     page_size: usize,
+    // Placeholder rendered when the list is empty
+    empty_text: Option<String>,
+    // Stable identity for re-selection across refreshes; display text is
+    // often volatile (volume %, signal, markers), so callers can supply a key
+    key_fn: Option<fn(&T) -> String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -42,7 +47,30 @@ impl<T> SelectableList<T> {
             current_match: None,
             search_direction: SearchDirection::Forward,
             page_size: 10, // Default, updated during render
+            empty_text: None,
+            key_fn: None,
         }
+    }
+
+    /// Set a placeholder rendered when the list is empty.
+    #[must_use]
+    pub fn with_empty_text(mut self, text: &str) -> Self {
+        self.empty_text = Some(text.to_string());
+        self
+    }
+
+    /// Set a stable identity key used to keep the selection on the same item
+    /// across refreshes. Defaults to the display text, which breaks when the
+    /// display embeds volatile data (volume, signal strength, markers).
+    #[must_use]
+    pub fn with_key_fn(mut self, key_fn: fn(&T) -> String) -> Self {
+        self.key_fn = Some(key_fn);
+        self
+    }
+
+    fn item_key(&self, item: &T) -> String {
+        self.key_fn
+            .map_or_else(|| (self.display_fn)(item), |f| f(item))
     }
 
     #[must_use]
@@ -51,18 +79,26 @@ impl<T> SelectableList<T> {
     }
 
     pub fn set_items(&mut self, items: Vec<T>) {
+        // Re-select by identity so periodic refreshes don't jump the
+        // selection when the backend reorders items.
+        let prev_key = self.selected().map(|it| self.item_key(it));
         self.items = items;
-        self.search_matches.clear();
-        self.current_match = None;
-        if self.items.is_empty() {
-            self.state.select(None);
-        } else if self.state.selected().is_none() {
-            self.state.select(Some(0));
-        } else if let Some(i) = self.state.selected()
-            && i >= self.items.len()
-        {
-            self.state.select(Some(self.items.len() - 1));
-        }
+
+        let by_identity = prev_key
+            .as_ref()
+            .and_then(|k| self.items.iter().position(|it| &self.item_key(it) == k));
+        let fallback = if self.items.is_empty() {
+            None
+        } else {
+            Some(
+                self.state
+                    .selected()
+                    .map_or(0, |i| i.min(self.items.len() - 1)),
+            )
+        };
+        self.state.select(by_identity.or(fallback));
+
+        self.refresh_search_matches();
     }
 
     #[must_use]
@@ -208,21 +244,41 @@ impl<T> SelectableList<T> {
         self.current_match = None;
     }
 
+    /// Indices of items whose display text contains the current query.
+    fn collect_search_matches(&self) -> Vec<usize> {
+        if self.search_query.is_empty() {
+            return Vec::new();
+        }
+        let query_lower = self.search_query.to_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                (self.display_fn)(item)
+                    .to_lowercase()
+                    .contains(&query_lower)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Recompute matches for the current query without moving the selection.
+    /// Used after `set_items` so an active search survives list refreshes.
+    fn refresh_search_matches(&mut self) {
+        self.search_matches = self.collect_search_matches();
+        self.current_match = self
+            .state
+            .selected()
+            .and_then(|sel| self.search_matches.iter().position(|&i| i == sel));
+    }
+
     /// Update search matches based on current query
     fn update_search_matches(&mut self) {
-        self.search_matches.clear();
+        self.search_matches = self.collect_search_matches();
         self.current_match = None;
 
         if self.search_query.is_empty() {
             return;
-        }
-
-        let query_lower = self.search_query.to_lowercase();
-        for (i, item) in self.items.iter().enumerate() {
-            let display = (self.display_fn)(item).to_lowercase();
-            if display.contains(&query_lower) {
-                self.search_matches.push(i);
-            }
         }
 
         // Jump to first match from current position
@@ -352,6 +408,29 @@ impl<T> SelectableList<T> {
         // Update page size based on visible area (minus borders)
         self.page_size = area.height.saturating_sub(2) as usize;
 
+        let border_style = if focused {
+            theme.border_focused()
+        } else {
+            theme.border()
+        };
+
+        if self.items.is_empty()
+            && let Some(text) = &self.empty_text
+        {
+            let placeholder = Paragraph::new(Line::from(Span::styled(text.clone(), theme.muted())))
+                .alignment(ratatui::layout::Alignment::Center)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(Theme::BORDER_TYPE)
+                        .border_style(border_style)
+                        .title(title)
+                        .title_style(theme.title()),
+                );
+            frame.render_widget(placeholder, area);
+            return;
+        }
+
         let query_lower = self.search_query.to_lowercase();
         let has_query = !query_lower.is_empty();
 
@@ -393,12 +472,6 @@ impl<T> SelectableList<T> {
                 ListItem::new(Line::from(Span::raw(full_text)))
             })
             .collect();
-
-        let border_style = if focused {
-            theme.border_focused()
-        } else {
-            theme.border()
-        };
 
         let list = List::new(items)
             .block(

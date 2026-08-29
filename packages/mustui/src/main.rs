@@ -19,14 +19,15 @@ use playback::{PlaybackOptions, ShuffleLevel};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout},
-    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Paragraph},
 };
 use rodio::{Decoder, OutputStream, Sink, Source};
 use tuigreat::{
     Action, App, AppResult, StatusLevel, Theme,
-    widgets::{HelpPopup, SearchDirection, SearchPopup, SelectableList, Tabs, centered_rect},
+    widgets::{
+        HelpPopup, InputEvent, SearchDirection, SearchPopup, SelectableList, Tabs, TextInput,
+    },
     yank,
 };
 
@@ -58,8 +59,9 @@ struct MusicTui {
     stream_handle: Option<rodio::OutputStreamHandle>,
     playing_artist: Option<String>,
     playing_album: Option<String>,
-    playing_song: Option<usize>,
-    playing_song_path: Option<PathBuf>,
+    /// Display name and path of the track playback was last started for
+    /// (set even when playback fails so next/prev can skip past it)
+    playing_track: Option<(String, PathBuf)>,
     /// Volume stored as 0-100 percent to avoid float-to-int casts
     volume_pct: u8,
     start_time: Option<Instant>,
@@ -71,8 +73,7 @@ struct MusicTui {
     // Music library root for "All" shuffle
     music_root: Option<PathBuf>,
     // Directory input popup
-    path_input: String,
-    path_error: Option<String>,
+    path_input: TextInput,
     // MPRIS
     mpris: MprisHandle,
 }
@@ -109,6 +110,13 @@ impl MusicTui {
             UiMode::Normal
         };
 
+        // Prefill the path prompt with the (unusable) argument so the user
+        // can edit it instead of retyping
+        let mut path_input = TextInput::new(false);
+        if need_path_input {
+            path_input.set_value(&arg);
+        }
+
         let mut app = Self {
             theme: Theme::default(),
             tabs: Tabs::new(vec!["Library".to_string(), "Now Playing".to_string()])
@@ -124,8 +132,7 @@ impl MusicTui {
             stream_handle: Some(handle),
             playing_artist: None,
             playing_album: None,
-            playing_song: None,
-            playing_song_path: None,
+            playing_track: None,
             volume_pct: 50,
             start_time: None,
             pause_duration: Duration::ZERO,
@@ -133,8 +140,7 @@ impl MusicTui {
             status,
             playback: PlaybackOptions::default(),
             music_root,
-            path_input: String::new(),
-            path_error: None,
+            path_input,
             mpris: spawn_mpris_server(),
         };
 
@@ -147,22 +153,24 @@ impl MusicTui {
         Ok(app)
     }
 
+    /// Load a music directory. On failure the error is surfaced in the
+    /// status bar and the path prompt stays open.
     fn load_directory(&mut self, path: &str) {
         let expanded = expand_tilde(path);
 
         if !expanded.exists() {
-            self.path_error = Some(format!("Path does not exist: {}", expanded.display()));
+            self.status = format!(" Failed: path does not exist: {}", expanded.display());
             return;
         }
 
         if !expanded.is_dir() {
-            self.path_error = Some("Not a directory".to_string());
+            self.status = format!(" Failed: not a directory: {}", expanded.display());
             return;
         }
 
         let (artists, albums, has_artists) = scan_music_dir(&expanded);
         if artists.is_empty() && albums.is_empty() {
-            self.path_error = Some("No music found in directory".to_string());
+            self.status = format!(" Failed: no music found in {}", expanded.display());
             return;
         }
 
@@ -172,7 +180,6 @@ impl MusicTui {
         self.music_root = Some(expanded);
         self.ui_mode = UiMode::Normal;
         self.path_input.clear();
-        self.path_error = None;
 
         if has_artists {
             self.focus = 0;
@@ -183,6 +190,32 @@ impl MusicTui {
             self.status = format!(" {} albums", self.albums.items().len());
         }
         self.load_songs_for_selected_album();
+    }
+
+    /// Rescan the current music root from disk, keeping selections.
+    fn rescan_library(&mut self) {
+        let Some(root) = self.music_root.clone() else {
+            self.status = " No music directory loaded".to_string();
+            return;
+        };
+
+        let (artists, albums, has_artists) = scan_music_dir(&root);
+        if artists.is_empty() && albums.is_empty() {
+            self.status = format!(" Failed: no music found in {}", root.display());
+            return;
+        }
+
+        // set_items re-selects by name, so selections survive the rescan
+        self.artists.set_items(artists);
+        self.albums.set_items(albums);
+        self.has_artists = has_artists;
+        self.focus = self.focus.max(self.min_focus());
+
+        if has_artists {
+            self.load_albums_for_selected_artist();
+        }
+        self.load_songs_for_selected_album();
+        self.status = format!(" Rescanned {}", root.display());
     }
 
     fn load_albums_for_selected_artist(&mut self) {
@@ -214,16 +247,15 @@ impl MusicTui {
         }
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_nanos());
         (nanos as usize) % max
     }
 
     /// Play the currently selected album from the first (or random) song
-    fn play_album(&mut self) -> AppResult<()> {
+    fn play_album(&mut self) {
         self.load_songs_for_selected_album();
         if self.songs.items().is_empty() {
-            return Ok(());
+            return;
         }
 
         // Pick first song or random if shuffle enabled
@@ -234,65 +266,89 @@ impl MusicTui {
         };
 
         self.songs.select(idx);
-        self.playing_artist = self.artists.selected().map(|a| a.name.clone());
-        self.playing_album = self.albums.selected().map(|a| a.name.clone());
-        self.playing_song = Some(idx);
-
-        if let Some(song) = self.songs.items().get(idx).cloned() {
-            self.playing_song_path = Some(song.path.clone());
-            self.play_song(&song)?;
-        }
-        Ok(())
+        self.play_selected();
     }
 
     /// Play the first album of the currently selected artist
-    fn play_artist(&mut self) -> AppResult<()> {
+    fn play_artist(&mut self) {
         self.load_albums_for_selected_artist();
         if self.albums.items().is_empty() {
-            return Ok(());
+            return;
         }
 
         // Select first album
         self.albums.first();
-        self.play_album()
+        self.play_album();
     }
 
-    fn play_selected(&mut self) -> AppResult<()> {
+    /// Play the currently selected song. Returns true if playback started.
+    fn play_selected(&mut self) -> bool {
         if let Some(song) = self.songs.selected().cloned() {
-            self.playing_song_path = Some(song.path.clone());
-            self.play_song(&song)?;
             self.playing_artist = self.artists.selected().map(|a| a.name.clone());
             self.playing_album = self.albums.selected().map(|a| a.name.clone());
-            self.playing_song = self.songs.selected_index();
+            self.play_song(&song)
+        } else {
+            false
         }
-        Ok(())
     }
 
-    fn play_song(&mut self, song: &Song) -> AppResult<()> {
-        if let Some(ref handle) = self.stream_handle {
-            // Stop and drop current sink to free resources
-            if let Some(old_sink) = self.sink.take() {
-                old_sink.stop();
-                drop(old_sink);
-            }
+    /// Open and decode an audio file, mapping any error to a display string.
+    fn decode_song(path: &std::path::Path) -> Result<Decoder<BufReader<File>>, String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        Decoder::new(BufReader::new(file)).map_err(|e| e.to_string())
+    }
 
-            // Create new sink and play
-            let sink = Sink::try_new(handle)?;
-            let file = File::open(&song.path)?;
-            let source = Decoder::new(BufReader::new(file))?;
-            self.song_duration = source.total_duration();
-            sink.append(source);
-            sink.set_volume(self.volume_f32());
-            sink.play();
+    /// Start playing a song. Failures (missing/corrupt file, audio backend)
+    /// are surfaced in the status bar and never abort the app.
+    /// Returns true if playback started.
+    fn play_song(&mut self, song: &Song) -> bool {
+        // Remember the track even on failure so next/prev can skip past it
+        self.playing_track = Some((song.name.clone(), song.path.clone()));
 
-            self.sink = Some(sink);
-            self.playback.paused = false;
-            self.start_time = Some(Instant::now());
-            self.pause_duration = Duration::ZERO;
-            self.status = format!(" Playing: {}", song.name);
-            self.update_mpris_state();
+        let Some(handle) = self.stream_handle.clone() else {
+            return false;
+        };
+
+        // Stop and drop current sink to free resources
+        if let Some(old_sink) = self.sink.take() {
+            old_sink.stop();
+            drop(old_sink);
         }
-        Ok(())
+
+        let source = match Self::decode_song(&song.path) {
+            Ok(source) => source,
+            Err(e) => {
+                self.status = format!(" Failed to play: {e}");
+                self.song_duration = None;
+                self.start_time = None;
+                self.update_mpris_state();
+                return false;
+            }
+        };
+
+        let sink = match Sink::try_new(&handle) {
+            Ok(sink) => sink,
+            Err(e) => {
+                self.status = format!(" Failed to play: {e}");
+                self.song_duration = None;
+                self.start_time = None;
+                self.update_mpris_state();
+                return false;
+            }
+        };
+
+        self.song_duration = source.total_duration();
+        sink.append(source);
+        sink.set_volume(self.volume_f32());
+        sink.play();
+
+        self.sink = Some(sink);
+        self.playback.paused = false;
+        self.start_time = Some(Instant::now());
+        self.pause_duration = Duration::ZERO;
+        self.status = format!(" Playing: {}", song.name);
+        self.update_mpris_state();
+        true
     }
 
     fn toggle_pause(&mut self) {
@@ -323,8 +379,7 @@ impl MusicTui {
         self.sink = None;
         self.playing_artist = None;
         self.playing_album = None;
-        self.playing_song = None;
-        self.playing_song_path = None;
+        self.playing_track = None;
         self.playback.paused = false;
         self.start_time = None;
         self.song_duration = None;
@@ -332,18 +387,23 @@ impl MusicTui {
         self.update_mpris_state();
     }
 
+    /// Path of the track playback was last started for
+    fn playing_path(&self) -> Option<&PathBuf> {
+        self.playing_track.as_ref().map(|(_, path)| path)
+    }
+
     fn update_mpris_state(&self) {
         let title = self
-            .playing_song
-            .and_then(|i| self.songs.items().get(i))
-            .map(|s| s.name.clone())
+            .playing_track
+            .as_ref()
+            .map(|(name, _)| name.clone())
             .unwrap_or_default();
 
         self.mpris.update_state(MprisState {
             title,
             artist: self.playing_artist.clone().unwrap_or_default(),
             album: self.playing_album.clone().unwrap_or_default(),
-            playing: self.playing_song.is_some() && !self.playback.paused,
+            playing: self.sink.is_some() && !self.playback.paused,
             volume: f64::from(self.volume_pct) / 100.0,
         });
     }
@@ -357,30 +417,29 @@ impl MusicTui {
         }
     }
 
-    fn next_song(&mut self) -> AppResult<()> {
+    /// Play the next song. Returns true if playback started.
+    fn next_song(&mut self) -> bool {
         if self.playback.shuffle {
             match self.playback.shuffle_level {
-                ShuffleLevel::Album => self.next_song_shuffle_album()?,
-                ShuffleLevel::Artist => self.next_song_shuffle_artist()?,
-                ShuffleLevel::All => self.next_song_shuffle_all()?,
+                ShuffleLevel::Album => self.next_song_shuffle_album(),
+                ShuffleLevel::Artist => self.next_song_shuffle_artist(),
+                ShuffleLevel::All => self.next_song_shuffle_all(),
             }
         } else {
-            self.next_song_sequential()?;
+            self.next_song_sequential()
         }
-        Ok(())
     }
 
-    fn next_song_sequential(&mut self) -> AppResult<()> {
+    fn next_song_sequential(&mut self) -> bool {
         let len = self.songs.items().len();
         if len == 0 {
             self.playback.auto_play = false;
             self.status = " No songs available".to_string();
-            return Ok(());
+            return false;
         }
         // Find current song by path, not stale index
         let current_idx = self
-            .playing_song_path
-            .as_ref()
+            .playing_path()
             .and_then(|p| self.songs.items().iter().position(|s| &s.path == p));
         let next_idx = match current_idx {
             Some(idx) => (idx + 1) % len,
@@ -390,17 +449,16 @@ impl MusicTui {
         self.play_selected()
     }
 
-    fn next_song_shuffle_album(&mut self) -> AppResult<()> {
+    fn next_song_shuffle_album(&mut self) -> bool {
         let len = self.songs.items().len();
         if len == 0 {
             self.playback.auto_play = false;
             self.status = " No songs available".to_string();
-            return Ok(());
+            return false;
         }
         // Find current song by path to avoid repeating
         let current_idx = self
-            .playing_song_path
-            .as_ref()
+            .playing_path()
             .and_then(|p| self.songs.items().iter().position(|s| &s.path == p));
         let next_idx = if len == 1 {
             0
@@ -415,7 +473,7 @@ impl MusicTui {
         self.play_selected()
     }
 
-    fn next_song_shuffle_artist(&mut self) -> AppResult<()> {
+    fn next_song_shuffle_artist(&mut self) -> bool {
         // Get current artist
         let artist = match self.artists.selected() {
             Some(a) => a.clone(),
@@ -435,13 +493,12 @@ impl MusicTui {
         if all_songs.is_empty() {
             self.playback.auto_play = false;
             self.status = " No songs available".to_string();
-            return Ok(());
+            return false;
         }
 
         // Find current song index to avoid repeating
         let current_idx = self
-            .playing_song_path
-            .as_ref()
+            .playing_path()
             .and_then(|p| all_songs.iter().position(|(_, s)| &s.path == p));
 
         // Pick random song, avoiding current
@@ -464,7 +521,7 @@ impl MusicTui {
         self.play_selected()
     }
 
-    fn next_song_shuffle_all(&mut self) -> AppResult<()> {
+    fn next_song_shuffle_all(&mut self) -> bool {
         let root = match &self.music_root {
             Some(r) => r.clone(),
             None => return self.next_song_shuffle_album(), // Fallback
@@ -478,13 +535,12 @@ impl MusicTui {
         if all_songs.is_empty() {
             self.playback.auto_play = false;
             self.status = " No songs available".to_string();
-            return Ok(());
+            return false;
         }
 
         // Find current song index to avoid repeating
         let current_idx = self
-            .playing_song_path
-            .as_ref()
+            .playing_path()
             .and_then(|p| all_songs.iter().position(|s| &s.path == p));
 
         // Pick random song, avoiding current
@@ -497,10 +553,7 @@ impl MusicTui {
         // Find the album containing this song (parent directory)
         let Some(album_path) = song.path.parent().map(std::path::Path::to_path_buf) else {
             // Fallback: just play it
-            self.playing_song_path = Some(song.path.clone());
-            self.play_song(&song)?;
-            self.playing_song = None;
-            return Ok(());
+            return self.play_song(&song);
         };
 
         // If we have artist hierarchy, find the artist first
@@ -534,43 +587,39 @@ impl MusicTui {
         }
 
         // Fallback: play directly if we couldn't navigate to it
-        self.playing_song_path = Some(song.path.clone());
-        self.play_song(&song)?;
+        let started = self.play_song(&song);
         self.playing_artist = None;
         self.playing_album = album_path
             .file_name()
             .and_then(|n| n.to_str())
             .map(String::from);
-        self.playing_song = None; // Not in current list
-        self.status = format!(" Playing: {}", song.name);
-        Ok(())
+        started
     }
 
-    fn prev_song(&mut self) -> AppResult<()> {
+    /// Play the previous song. Returns true if playback started.
+    fn prev_song(&mut self) -> bool {
         if self.playback.shuffle {
             // In shuffle mode, "previous" plays another random song from the same scope
             match self.playback.shuffle_level {
-                ShuffleLevel::Album => self.prev_song_shuffle_album()?,
-                ShuffleLevel::Artist => self.next_song_shuffle_artist()?, // Reuse next logic
-                ShuffleLevel::All => self.next_song_shuffle_all()?,       // Reuse next logic
+                ShuffleLevel::Album => self.prev_song_shuffle_album(),
+                ShuffleLevel::Artist => self.next_song_shuffle_artist(),
+                ShuffleLevel::All => self.next_song_shuffle_all(),
             }
         } else {
-            self.prev_song_sequential()?;
+            self.prev_song_sequential()
         }
-        Ok(())
     }
 
-    fn prev_song_sequential(&mut self) -> AppResult<()> {
+    fn prev_song_sequential(&mut self) -> bool {
         let len = self.songs.items().len();
         if len == 0 {
             self.playback.auto_play = false;
             self.status = " No songs available".to_string();
-            return Ok(());
+            return false;
         }
         // Find current song by path, not stale index
         let current_idx = self
-            .playing_song_path
-            .as_ref()
+            .playing_path()
             .and_then(|p| self.songs.items().iter().position(|s| &s.path == p));
         let prev_idx = match current_idx {
             Some(idx) => {
@@ -586,17 +635,16 @@ impl MusicTui {
         self.play_selected()
     }
 
-    fn prev_song_shuffle_album(&mut self) -> AppResult<()> {
+    fn prev_song_shuffle_album(&mut self) -> bool {
         let len = self.songs.items().len();
         if len == 0 {
             self.playback.auto_play = false;
             self.status = " No songs available".to_string();
-            return Ok(());
+            return false;
         }
         // Find current song by path to avoid repeating
         let current_idx = self
-            .playing_song_path
-            .as_ref()
+            .playing_path()
             .and_then(|p| self.songs.items().iter().position(|s| &s.path == p));
         let prev_idx = if len == 1 {
             0
@@ -665,8 +713,9 @@ impl MusicTui {
         }
 
         // Jump to song by path (more reliable after shuffle changes context)
-        if let Some(ref song_path) = self.playing_song_path
-            && let Some(idx) = self.songs.items().iter().position(|s| &s.path == song_path)
+        if let Some(idx) = self
+            .playing_path()
+            .and_then(|p| self.songs.items().iter().position(|s| &s.path == p))
         {
             self.songs.select(idx);
         }
@@ -696,19 +745,8 @@ impl MusicTui {
             lines.push(Line::from(format!("Album: {album}")));
         }
 
-        if let Some(ref song_path) = self.playing_song_path {
-            // Look up song by path for accurate display after shuffle
-            if let Some(song) = self.songs.items().iter().find(|s| &s.path == song_path) {
-                let name = &song.name;
-                lines.push(Line::from(format!("Song: {name}")));
-            } else {
-                // Song not in current list - get name from path
-                let name = song_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Unknown");
-                lines.push(Line::from(format!("Song: {name}")));
-            }
+        if let Some((name, _)) = &self.playing_track {
+            lines.push(Line::from(format!("Song: {name}")));
         } else {
             lines.push(Line::from("No song playing"));
         }
@@ -739,7 +777,7 @@ impl MusicTui {
 
         let state = if self.playback.paused {
             "Paused"
-        } else if self.playing_song_path.is_some() {
+        } else if self.sink.is_some() {
             "Playing"
         } else {
             "Stopped"
@@ -974,8 +1012,7 @@ impl MusicTui {
         } else {
             // Look up playing song by path for accurate marker
             let playing_song_idx = self
-                .playing_song_path
-                .as_ref()
+                .playing_path()
                 .and_then(|path| self.songs.items().iter().position(|s| &s.path == path));
             self.albums.render_with_marker(
                 frame,
@@ -1023,9 +1060,9 @@ impl MusicTui {
         );
 
         let shuffle_indicator = if self.playback.shuffle {
-            format!("[{}]", self.playback.shuffle_level.short())
+            format!("[SHF:{}]", self.playback.shuffle_level.short())
         } else {
-            "[-]".to_string()
+            "[SHF:OFF]".to_string()
         };
         let shuffle_style = if self.playback.shuffle {
             self.theme.success()
@@ -1042,7 +1079,7 @@ impl MusicTui {
         let status_text = Line::from(vec![
             Span::raw(" "),
             Span::styled(shuffle_indicator, shuffle_style),
-            Span::styled("[A]", auto_style),
+            Span::styled("[AUTO]", auto_style),
             Span::raw(vol_bar),
             Span::styled(self.status.clone(), status_style),
         ]);
@@ -1059,44 +1096,6 @@ impl MusicTui {
         }
     }
 
-    /// Render the path input popup
-    fn render_path_input_popup(&self, frame: &mut Frame) {
-        let area = centered_rect(60, 9, frame.area());
-        frame.render_widget(Clear, area);
-
-        let block = Block::default()
-            .title(" Music Directory ")
-            .title_style(self.theme.title())
-            .borders(Borders::ALL)
-            .border_type(Theme::BORDER_TYPE)
-            .border_style(self.theme.border_focused());
-
-        let error_line = if let Some(ref err) = self.path_error {
-            Line::from(Span::styled(format!("  {err}"), self.theme.error()))
-        } else {
-            Line::from("")
-        };
-
-        let content = vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("  Path: "),
-                Span::raw(&self.path_input),
-                Span::styled("_", Style::default().add_modifier(Modifier::SLOW_BLINK)),
-            ]),
-            Line::from(""),
-            error_line,
-            Line::from(""),
-            Line::from(Span::styled(
-                "  [Enter] Load  [Esc] Cancel",
-                self.theme.muted(),
-            )),
-        ];
-
-        let popup = Paragraph::new(content).block(block);
-        frame.render_widget(popup, area);
-    }
-
     /// Handle actions when in search mode
     fn handle_search_action(&mut self, action: Action) {
         match action {
@@ -1107,7 +1106,7 @@ impl MusicTui {
                     self.search_pop();
                 }
             }
-            Action::Quit => self.clear_search(),
+            Action::Cancel | Action::Quit => self.clear_search(),
             Action::Select => {
                 // Confirm search, exit search mode but keep matches
                 self.ui_mode = UiMode::Normal;
@@ -1122,37 +1121,23 @@ impl MusicTui {
 
     /// Handle actions when in path input mode. Returns false if should quit.
     fn handle_path_input_action(&mut self, action: Action) -> bool {
-        match action {
-            Action::Back => {
-                if self.path_input.is_empty() {
-                    // Cancel - quit if no albums loaded
-                    if self.albums.items().is_empty() {
-                        return false;
-                    }
-                    self.ui_mode = UiMode::Normal;
-                    self.path_error = None;
-                } else {
-                    self.path_input.pop();
-                    self.path_error = None;
-                }
+        // Ctrl+C quits the app even from the popup; Esc merely cancels
+        if action == Action::Quit {
+            return false;
+        }
+        match self.path_input.apply(action) {
+            InputEvent::Submitted => {
+                let path = self.path_input.value().to_string();
+                self.load_directory(&path);
             }
-            Action::Quit => {
+            InputEvent::Cancelled => {
+                // Nothing loaded yet: cancelling the prompt means quitting
                 if self.albums.items().is_empty() {
                     return false;
                 }
                 self.ui_mode = UiMode::Normal;
-                self.path_input.clear();
-                self.path_error = None;
             }
-            Action::Select => {
-                let path = self.path_input.clone();
-                self.load_directory(&path);
-            }
-            Action::Char(c) => {
-                self.path_input.push(c);
-                self.path_error = None;
-            }
-            _ => {}
+            InputEvent::Edited | InputEvent::Ignored => {}
         }
         true
     }
@@ -1220,14 +1205,18 @@ impl MusicTui {
     }
 
     /// Handle playback-related actions
-    fn handle_playback_action(&mut self, action: Action) -> AppResult<()> {
+    fn handle_playback_action(&mut self, action: Action) {
         match action {
             Action::Mute | Action::Char(' ') => self.toggle_pause(),
             Action::VolumeUp => self.volume_up(),
             Action::VolumeDown => self.volume_down(),
             Action::Delete => self.stop(),
-            Action::Char('>') => self.next_song()?,
-            Action::Char('<') => self.prev_song()?,
+            Action::Char('>') => {
+                self.next_song();
+            }
+            Action::Char('<') => {
+                self.prev_song();
+            }
             Action::Char('a') => {
                 self.playback.auto_play = !self.playback.auto_play;
                 self.status = format!(
@@ -1249,7 +1238,7 @@ impl MusicTui {
                     }
                 );
             }
-            Action::Refresh | Action::Char('r') => {
+            Action::Char('x') => {
                 // Pick random from focused list and play
                 match self.focus {
                     0 if !self.artists.items().is_empty() => {
@@ -1257,25 +1246,125 @@ impl MusicTui {
                         self.artists.select(idx);
                         self.load_albums_for_selected_artist();
                         self.load_songs_for_selected_album();
-                        self.play_selected()?;
+                        self.play_selected();
                     }
                     1 if !self.albums.items().is_empty() => {
                         let idx = Self::simple_random(self.albums.items().len());
                         self.albums.select(idx);
                         self.load_songs_for_selected_album();
-                        self.play_selected()?;
+                        self.play_selected();
                     }
                     2 if !self.songs.items().is_empty() => {
                         let idx = Self::simple_random(self.songs.items().len());
                         self.songs.select(idx);
-                        self.play_selected()?;
+                        self.play_selected();
                     }
                     _ => {}
                 }
             }
             _ => {}
         }
-        Ok(())
+    }
+
+    /// Advance auto-play to the next song, skipping unplayable tracks.
+    /// Gives up after 5 consecutive failures.
+    fn advance_auto_play(&mut self) {
+        const MAX_SKIPS: u8 = 5;
+        for _ in 0..MAX_SKIPS {
+            if self.next_song() {
+                return;
+            }
+            if !self.playback.auto_play {
+                // No songs available; next_song already disabled auto-play
+                return;
+            }
+        }
+        self.status = " Auto-play stopped: 5 tracks failed to play".to_string();
+    }
+
+    /// Handle actions in normal mode. Returns false if the app should quit.
+    fn handle_normal_action(&mut self, action: Action) -> bool {
+        match action {
+            Action::Quit => {
+                self.stop();
+                return false;
+            }
+            Action::Help => self.ui_mode = UiMode::Help,
+            // Navigation
+            Action::Down | Action::Up | Action::Top | Action::Bottom => {
+                self.handle_navigation(action);
+            }
+            Action::Left => {
+                if self.current_tab() == 0 && self.focus > self.min_focus() {
+                    self.focus -= 1;
+                } else {
+                    self.tabs.previous();
+                }
+            }
+            Action::Right => {
+                if self.current_tab() == 0 && self.focus < 2 {
+                    self.focus += 1;
+                } else {
+                    self.tabs.next();
+                }
+            }
+            Action::NextTab => self.tabs.next(),
+            // Selection
+            Action::Select if self.current_tab() == 0 => match self.focus {
+                0 => self.play_artist(),
+                1 => self.play_album(),
+                2 => {
+                    self.play_selected();
+                }
+                _ => {}
+            },
+            // Page navigation
+            Action::PageUp => self.half_page_up(),
+            Action::PageDown => self.half_page_down(),
+            Action::FullPageUp => self.full_page_up(),
+            Action::FullPageDown => self.full_page_down(),
+            // Search
+            Action::Search if self.current_tab() == 0 => {
+                self.start_search(SearchDirection::Forward);
+            }
+            Action::SearchNext => self.next_match(),
+            Action::SearchPrev => self.prev_match(),
+            // Yank
+            Action::Yank => self.yank_selected(),
+            // Rescan library from disk
+            Action::Refresh => self.rescan_library(),
+            // Playback (delegate to helper)
+            Action::Mute
+            | Action::VolumeUp
+            | Action::VolumeDown
+            | Action::Delete
+            | Action::Char(' ' | '>' | '<' | 'a' | 'S' | 'x') => {
+                self.handle_playback_action(action);
+            }
+            // Jump to char (vim-style f/F)
+            Action::JumpTo if self.current_tab() == 0 => {
+                self.ui_mode = UiMode::Jump { forward: true };
+                self.status = " Jump to: ".to_string();
+            }
+            Action::JumpBack if self.current_tab() == 0 => {
+                self.ui_mode = UiMode::Jump { forward: false };
+                self.status = " Jump back to: ".to_string();
+            }
+            // Jump to playing
+            Action::Char('\'') => self.jump_to_playing(),
+            // Open directory picker, prefilled with the current music dir
+            Action::Char('o') => {
+                let current = self
+                    .music_root
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.path_input.set_value(&current);
+                self.ui_mode = UiMode::PathInput;
+            }
+            _ => {}
+        }
+        true
     }
 }
 
@@ -1296,6 +1385,11 @@ impl App for MusicTui {
     }
 
     fn tick(&mut self) -> AppResult<()> {
+        // Surface MPRIS thread failures in the status bar
+        while let Ok(err) = self.mpris.err_rx.try_recv() {
+            self.status = format!(" MPRIS unavailable: {err}");
+        }
+
         // Handle MPRIS commands
         while let Ok(cmd) = self.mpris.cmd_rx.try_recv() {
             match cmd {
@@ -1306,34 +1400,32 @@ impl App for MusicTui {
                     }
                 }
                 MprisCommand::Pause => {
-                    if !self.playback.paused && self.playing_song_path.is_some() {
+                    if !self.playback.paused && self.playing_track.is_some() {
                         self.toggle_pause();
                     }
                 }
                 MprisCommand::Stop => self.stop(),
                 MprisCommand::Next => {
-                    let _ = self.next_song();
+                    self.next_song();
                 }
                 MprisCommand::Previous => {
-                    let _ = self.prev_song();
+                    self.prev_song();
                 }
             }
         }
 
         // Check if current song finished and auto-play is enabled
         if self.playback.auto_play
-            && self.playing_song_path.is_some()
+            && self.playing_track.is_some()
             && !self.playback.paused
-            && let Some(ref sink) = self.sink
-            && sink.empty()
+            && self.sink.as_ref().is_some_and(rodio::Sink::empty)
         {
-            // Song finished, play next
-            self.next_song()?;
+            // Song finished, play next (skipping unplayable tracks)
+            self.advance_auto_play();
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn handle_action(&mut self, action: Action) -> AppResult<bool> {
         // Jump mode - waiting for character
         if let UiMode::Jump { forward } = self.ui_mode {
@@ -1378,96 +1470,17 @@ impl App for MusicTui {
 
         // Help mode
         if self.ui_mode == UiMode::Help {
-            if matches!(action, Action::Help | Action::Back | Action::Quit) {
+            if matches!(
+                action,
+                Action::Help | Action::Back | Action::Cancel | Action::Quit
+            ) {
                 self.ui_mode = UiMode::Normal;
             }
             return Ok(true);
         }
 
         // Normal mode - dispatch to appropriate handlers
-        match action {
-            Action::Quit => {
-                self.stop();
-                return Ok(false);
-            }
-            Action::Help => self.ui_mode = UiMode::Help,
-            // Navigation
-            Action::Down | Action::Up | Action::Top | Action::Bottom => {
-                self.handle_navigation(action);
-            }
-            Action::Left => {
-                if self.current_tab() == 0 && self.focus > self.min_focus() {
-                    self.focus -= 1;
-                } else {
-                    self.tabs.previous();
-                }
-            }
-            Action::Right => {
-                if self.current_tab() == 0 && self.focus < 2 {
-                    self.focus += 1;
-                } else {
-                    self.tabs.next();
-                }
-            }
-            // Selection
-            Action::Select => {
-                if self.current_tab() == 0 {
-                    match self.focus {
-                        0 => self.play_artist()?,
-                        1 => self.play_album()?,
-                        2 => self.play_selected()?,
-                        _ => {}
-                    }
-                }
-            }
-            // Page navigation
-            Action::PageUp => self.half_page_up(),
-            Action::PageDown => self.half_page_down(),
-            Action::FullPageUp => self.full_page_up(),
-            Action::FullPageDown => self.full_page_down(),
-            // Search
-            Action::Search => {
-                if self.current_tab() == 0 {
-                    self.start_search(SearchDirection::Forward);
-                }
-            }
-            Action::SearchNext => self.next_match(),
-            Action::SearchPrev => self.prev_match(),
-            // Yank
-            Action::Yank => self.yank_selected(),
-            // Playback (delegate to helper)
-            Action::Mute
-            | Action::VolumeUp
-            | Action::VolumeDown
-            | Action::Delete
-            | Action::Refresh
-            | Action::Char(' ' | '>' | '<' | 'a' | 'S' | 'r') => {
-                self.handle_playback_action(action)?;
-            }
-            // Jump to char (vim-style f/F)
-            Action::JumpTo => {
-                if self.current_tab() == 0 {
-                    self.ui_mode = UiMode::Jump { forward: true };
-                    self.status = " Jump to: ".to_string();
-                }
-            }
-            Action::JumpBack => {
-                if self.current_tab() == 0 {
-                    self.ui_mode = UiMode::Jump { forward: false };
-                    self.status = " Jump back to: ".to_string();
-                }
-            }
-            // Jump to playing
-            Action::Paste => self.jump_to_playing(),
-            // Open directory picker
-            Action::Char('o') => {
-                self.ui_mode = UiMode::PathInput;
-                self.path_input.clear();
-                self.path_error = None;
-            }
-            _ => {}
-        }
-        Ok(true)
+        Ok(self.handle_normal_action(action))
     }
 
     fn render(&mut self, frame: &mut Frame) {
@@ -1499,6 +1512,7 @@ impl App for MusicTui {
                 let bindings = [
                     ("j/k", "Navigate"),
                     ("h/l", "Switch panel"),
+                    ("Tab", "Next tab"),
                     ("g/G", "Top/Bottom"),
                     ("C-u/C-d", "Half page"),
                     ("C-b/C-f", "Full page"),
@@ -1510,13 +1524,17 @@ impl App for MusicTui {
                     ("+/-", "Volume"),
                     ("</>", "Prev/Next song"),
                     ("f/F", "Jump to char"),
-                    ("p", "Jump to playing"),
-                    ("r", "Play random"),
+                    ("'", "Jump to playing"),
+                    ("x", "Play random"),
+                    ("r", "Rescan library"),
                     ("S", "Toggle shuffle"),
                     ("a", "Toggle auto-play"),
                     ("o", "Open directory"),
                     ("d", "Stop"),
                     ("q", "Quit"),
+                    ("", ""),
+                    ("[SHF:..]", "Shuffle scope: ART/ALB/SNG/OFF"),
+                    ("[AUTO]", "Auto-play (bright=on, dim=off)"),
                 ];
                 HelpPopup::render(frame, &bindings, &self.theme);
             }
@@ -1527,7 +1545,12 @@ impl App for MusicTui {
                 self.focused_match_info(),
                 &self.theme,
             ),
-            UiMode::PathInput => self.render_path_input_popup(frame),
+            UiMode::PathInput => self.path_input.render_popup(
+                frame,
+                " Music directory ",
+                "[Enter] Confirm  [Ctrl+V] Paste  [Esc] Cancel",
+                &self.theme,
+            ),
             UiMode::Normal | UiMode::Jump { .. } => {}
         }
     }

@@ -26,14 +26,10 @@ impl StatusLevel {
     /// Looks for common prefixes like "Error:", "Failed:", etc.
     #[must_use]
     pub fn from_text(text: &str) -> Self {
-        let t = text.trim_start();
-        if t.starts_with("Error:")
-            || t.starts_with("Failed:")
-            || t.starts_with("Invalid")
-            || t.contains("failed")
-        {
+        let t = text.trim_start().to_lowercase();
+        if t.starts_with("error:") || t.starts_with("invalid") || t.contains("failed") {
             Self::Error
-        } else if t.starts_with("Warning:") {
+        } else if t.starts_with("warning:") {
             Self::Warning
         } else {
             Self::Info

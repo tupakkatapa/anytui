@@ -57,6 +57,11 @@
             };
           };
 
+          # Package builds run the cargo test suite (doCheck), so exposing them
+          # as checks makes 'nix flake check' gate on tests; the cargo-based
+          # pre-commit hooks can't run in the check sandbox (no registry access).
+          checks = packages;
+
           # Pre-commit hooks
           pre-commit.check.enable = false;
           pre-commit.settings.hooks = {
