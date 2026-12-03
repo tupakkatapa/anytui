@@ -1,5 +1,7 @@
 # anytui
 
+> Designed, reviewed and maintained by me. Most of the code was written by AI.
+
 Sick and tired of visually non-coherent GUI tools and managers which pull god-knows-what packages as their deps, not a fan of complicated CLI tools either. Luckily **anything can be TUI.**
 
 So here is some minimal, stateless TUI managers and tools for graphical desktop environments. Built with [Ratatui](https://ratatui.rs/) and a shared library for consistent look and feel. LMK if you feel like something is missing or not working.
